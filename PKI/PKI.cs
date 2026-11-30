@@ -423,7 +423,8 @@ namespace cloud.charging.open.PKI
 
             #region The registration authorities that connect over a WebSocket or over SSH
 
-            // Nothing listens yet - OnListening does. See PKI.RegistrationAuthorities.cs.
+            // Nothing listens yet: the node starts its stream server before
+            // OnListening. See PKI.RegistrationAuthorities.cs.
             BuildRAServer();
 
             #endregion
@@ -461,24 +462,10 @@ namespace cloud.charging.open.PKI
 
         #endregion
 
-        #region (protected override) OnListening()
-
-        /// <summary>
-        /// Begin listening for the registration authorities that connect over a
-        /// WebSocket or over SSH, once the web interface has its port.
-        /// </summary>
-        protected override Task OnListening()
-
-            => StartRAServer();
-
-        #endregion
-
         #region (protected override) OnStopping()
 
         protected override async Task OnStopping()
         {
-
-            await StopRAServer();
 
             if (revocationTimer is not null)
                 await revocationTimer.DisposeAsync();

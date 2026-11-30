@@ -17,8 +17,6 @@
 
 #region Usings
 
-using System.Collections.Concurrent;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
@@ -26,21 +24,19 @@ using Newtonsoft.Json.Linq;
 
 using org.GraphDefined.Vanaheimr.Illias;
 using org.GraphDefined.Vanaheimr.Hermod;
-using org.GraphDefined.Vanaheimr.Hermod.SSH;
-using org.GraphDefined.Vanaheimr.Hermod.WebSocket;
 
 using cloud.charging.open.protocols.WWCP.Node;
 using cloud.charging.open.protocols.WWCP.Node.PKI;
 using cloud.charging.open.protocols.WWCP.Node.Logins;
+using cloud.charging.open.protocols.WWCP.Node.Serving;
 using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
 using cloud.charging.open.protocols.WWCP.Node.Certificates;
-using cloud.charging.open.protocols.WWCP.Node.SecureShell;
+using cloud.charging.open.protocols.WWCP.Node.Configuration;
 
 using cloud.charging.open.PKI.Issuance;
 using cloud.charging.open.PKI.Enrollment;
 using cloud.charging.open.PKI.Revocation;
-using cloud.charging.open.PKI.Configuration;
 
 using ConnectionType = cloud.charging.open.protocols.WWCP.Node.Connections.ConnectionType;
 
@@ -58,19 +54,17 @@ namespace cloud.charging.open.PKI
     /// </summary>
     /// <remarks>
     /// <para>
-    /// <b>What connects is written down as a connection</b> of the type
-    /// "RegistrationAuthority", one the other end makes, in the store of
-    /// connections beside the configuration file. Nothing that is not written
-    /// down gets in, whatever it signs in with.
-    /// </para>
-    /// <para>
-    /// <b>Who signs in is decided as at the WebSocket port of OpenADR of a grid
-    /// operator</b>, by the same checks (<see cref="WebSocketSignIns"/>) and the
-    /// same kind of logins (<see cref="WebSocketLogins"/>): a password, a one-time
-    /// password, a TLS client certificate of a chain this PKI accepts or the key
-    /// pin of one - and over SSH a password, a one-time password bound to the
-    /// session or an SSH key. A login of a registration authority over SSH gets
-    /// the subsystem of the messages, and nothing else: no command line.
+    /// <b>The port, the door and the subsystem are the node's</b>: a stream
+    /// server of WWCP_Node (<see cref="StreamServer"/>), its stream a line of
+    /// JSON per text message. What connects is written down as a connection of
+    /// the type "RegistrationAuthority", one the other end makes, in the store
+    /// of connections beside the configuration file; nothing that is not
+    /// written down gets in, whatever it signs in with. Who signs in is decided
+    /// by the node's checks and logins: a password, a one-time password, a TLS
+    /// client certificate of a chain this PKI accepts or the key pin of one -
+    /// and over SSH a password, a one-time password bound to the session or an
+    /// SSH key. A login of a registration authority over SSH gets the subsystem
+    /// of the messages, and nothing else: no command line.
     /// </para>
     /// <para>
     /// <b>What it may sign is what EST signs</b>: a CSR is signed at the label of
@@ -94,7 +88,8 @@ namespace cloud.charging.open.PKI
         public const String RAListener = "ra";
 
         /// <summary>
-        /// What the messages of a PKI over SSH are called in what the SSH server says.
+        /// What the messages of a PKI are called where the node says something
+        /// of them, over SSH as well.
         /// </summary>
         public const String PKIOverSSHLabel = "PKI";
 
@@ -106,104 +101,102 @@ namespace cloud.charging.open.PKI
         public const String CreatedByPrefix = "ra:";
 
         /// <summary>
-        /// What the port is to the log, where it can not be had.
+        /// The TCP port a registration authority connects to, unless another is given.
         /// </summary>
-        public static readonly NodePort              RAServerPort  = new ("The WebSocket server of the PKI");
+        /// <remarks>
+        /// Beyond the ports the other OpenChargingCloud boxes use - a smartphone
+        /// 2346, a vehicle 2347, a station 2348 to 2350, a CSMS 2351 and 2352, a
+        /// gateway 2353 and 2354, an EMSP 2355 and 2359, a roaming hub 2356, an
+        /// energy meter 2357, a grid operator 2358 and 2363, the web interface of
+        /// this PKI 2360, a time server 2361 and a name server 2362 - which are
+        /// tried out on the same bench: the next one nobody has.
+        /// </remarks>
+        public static readonly IPPort                DefaultRAServerPort  = IPPort.Parse(2364);
 
         /// <summary>
         /// What the door of the WebSocket port calls the port and who comes to it.
         /// </summary>
-        public static readonly WebSocketSignInWords  RAWords       = new () {
-                                                                         Port         = "the WebSocket port of the PKI",
-                                                                         Who          = "A registration authority",
-                                                                         PinnedLogin  = "a registration authority",
-                                                                         Realm        = "PKI",
-                                                                         Tags         = [ "pki", "ra" ],
-                                                                         InboundTags  = [ "pki", "ra" ]
-                                                                     };
-
-        private RAServerConfiguration                         raServerSettings   = new RAServerConfiguration().Effective();
-        private StreamWebSocketServer?                        raServer;
-        private LoginSSHSignIns?                              raSSHSignIns;
-
-        private volatile Boolean                              raServerStarted;
-        private volatile Boolean                              raServerTLS;
-        private volatile Boolean                              pkiOverSSHServed;
-
-        /// <summary>
-        /// How many channels each connection of the store is in over now, by its id.
-        /// </summary>
-        private readonly ConcurrentDictionary<String, Int32>  rasIn              = new ();
-
-        /// <summary>
-        /// The logins in now, and over how many channels each.
-        /// </summary>
-        private readonly ConcurrentDictionary<String, Int32>  raLoginsIn         = new ();
-
-        private readonly CancellationTokenSource              rasStopping        = new ();
+        public static readonly WebSocketSignInWords  RAWords              = new () {
+                                                                                Port         = "the WebSocket port of the PKI",
+                                                                                Who          = "A registration authority",
+                                                                                PinnedLogin  = "a registration authority",
+                                                                                Realm        = "PKI",
+                                                                                Tags         = [ "pki", "ra" ],
+                                                                                InboundTags  = [ "pki", "ra" ]
+                                                                            };
 
         #endregion
 
         #region Properties
 
         /// <summary>
+        /// The stream server of the messages of a PKI: the WebSocket port and
+        /// the SSH subsystem the registration authorities connect to.
+        /// </summary>
+        public StreamServer                RAStreamServer          { get; private set; } = default!;
+
+        /// <summary>
         /// Which registration authorities may sign in over a WebSocket or over SSH, and with what.
         /// </summary>
-        public WebSocketLogins         WebSocketLogins         { get; private set; } = default!;
+        public WebSocketLogins             WebSocketLogins
+            => RAStreamServer.Logins;
 
         /// <summary>
         /// Which chains the certificate of a registration authority connecting
         /// over the WebSocket port of the PKI may lead to.
         /// </summary>
-        public ClientTrustStore        ClientTrust             { get; private set; } = default!;
+        public ClientTrustStore            ClientTrust
+            => RAStreamServer.ClientTrust;
 
         /// <summary>
         /// Who comes in at the WebSocket port of the PKI: the sign-in checks of its door.
         /// </summary>
-        public WebSocketSignIns        RASignIns               { get; private set; } = default!;
+        public WebSocketSignIns            RASignIns
+            => RAStreamServer.SignIns;
 
         /// <summary>
         /// What the WebSocket port of the PKI presents, out of the node's store:
         /// the listener "ra".
         /// </summary>
-        public ListenerCertificate     RAServerCertificate     { get; private set; } = default!;
+        public ListenerCertificate         RAServerCertificate
+            => RAStreamServer.ServerCertificate;
 
         /// <summary>
         /// What the WebSocket server of the PKI is configured as, with every
         /// field filled in.
         /// </summary>
-        public RAServerConfiguration   RAServerSettings
-            => raServerSettings;
+        public MessageServerConfiguration  RAServerSettings
+            => RAStreamServer.Settings;
 
         /// <summary>
-        /// The WebSocket server of the PKI, once it is built.
+        /// The WebSocket server of the PKI.
         /// </summary>
-        public StreamWebSocketServer?  RAServer
-            => raServer;
+        public StreamWebSocketServer       RAServer
+            => RAStreamServer.Server;
 
         /// <summary>
         /// Whether the WebSocket server of the PKI is listening right now.
         /// </summary>
-        public Boolean                 RAServerRunning
-            => raServerStarted;
+        public Boolean                     RAServerRunning
+            => RAStreamServer.Running;
 
         /// <summary>
         /// Whether the WebSocket port of the PKI speaks TLS, as decided when it started.
         /// </summary>
-        public Boolean                 RAServerTLS
-            => raServerTLS;
+        public Boolean                     RAServerTLS
+            => RAStreamServer.TLS;
 
         /// <summary>
         /// Whether the messages of a PKI are served over SSH right now.
         /// </summary>
-        public Boolean                 PKIOverSSHServed
-            => pkiOverSSHServed;
+        public Boolean                     PKIOverSSHServed
+            => RAStreamServer.OverSSHServed;
 
         /// <summary>
         /// The logins in over a WebSocket or over SSH now.
         /// </summary>
-        public IReadOnlyList<String>   RALoginsIn
-            => [.. raLoginsIn.Where(login => login.Value > 0).Select(login => login.Key)];
+        public IReadOnlyList<String>       RALoginsIn
+            => RAStreamServer.LoginsIn;
 
         #endregion
 
@@ -211,164 +204,45 @@ namespace cloud.charging.open.PKI
         #region (private) BuildRAServer()
 
         /// <summary>
-        /// The stores of who connects as a registration authority over a
-        /// WebSocket or over SSH, the WebSocket server and the subsystem over
-        /// SSH. Nothing listens yet.
+        /// The store of who connects as a registration authority over a
+        /// WebSocket or over SSH, and the stream server of the messages of a
+        /// PKI. Nothing listens yet: the node starts it before OnListening and
+        /// stops it after OnStopping.
         /// </summary>
         private void BuildRAServer()
         {
 
-            var directory = Path.GetDirectoryName(Path.GetFullPath(ConfigFile.Path)) ?? ".";
-
-            raServerSettings = (ReadTheRAServer() ?? new RAServerConfiguration()).Effective();
-
-            #region The connections: registration authorities that connect
-
-            Connections = new ConnectionStore(
-                              Path.Combine(directory, ConnectionStore.DefaultDirectoryName),
-                              TimeProvider,
-                              NodeNoun
-                          ) {
-
-                              // A registration authority, and nothing else: it
-                              // connects, and this PKI connects to nothing.
-                              Rules = new ConnectionRules {
-                                          Types                  = [ ConnectionType.RegistrationAuthority ],
-                                          Outbound               = false,
-                                          OCPP1_6                = false,
-                                          NamesTheNodeItLeadsTo  = false
-                                      }
-
-                          };
-
-            Connections.OnConnectionsChanged += SayWhichRAIsWaitedFor;
-            Connections.OnNotice             += (level, message) => Log.Log(level, message, "pki", "connections");
-
-            // What every node that keeps connections has, though this one makes
-            // none: the key its connections would sign in over SSH with.
-            SshKey = new SshClientKey(
-                         Path.Combine(Connections.Path, SshClientKey.DirectoryName),
-                         $"pki@{Environment.MachineName}",
-                         NodeNoun:  NodeNoun
-                     );
-
-            SshKey.OnNotice += (level, message) => Log.Log(level, message, "pki", "connections", "ssh", "security");
-
-            #endregion
-
-            #region What it presents, out of the node's store
-
-            ListenerCertificates.KeepServingLast(RAListener);
-
-            RAServerCertificate = ListenerCertificates.For(RAListener, "the WebSocket port of the PKI");
-
-            #endregion
-
-            #region The two stores of who signs in
-
-            ClientTrust      = new ClientTrustStore(
-                                   Path.Combine(directory, ClientTrustStore.DefaultDirectoryName),
-                                   TimeProvider,
-                                   NodeNoun,
-                                   "registration authority"
-                               );
-
-            ClientTrust.OnNotice += (level, message) => Log.Log(level, message, "pki", "tls", "trust");
-
-            ClientTrust.KeepToItsOwner();
-
-            WebSocketLogins  = new WebSocketLogins(
-                                   Path.Combine(directory, WebSocketLogins.DefaultFileName),
-                                   TimeProvider,
-                                   NodeNoun,
-                                   ClientTrust.ClientNoun
-                               );
-
-            WebSocketLogins.OnNotice += (level, message) => Log.Log(level, message, "pki", "ra", "auth");
-
-            if (!WebSocketLogins.TryLoad(out var loginsError))
-                throw new InvalidOperationException($"{loginsError} Repair or remove it and start again.");
-
-            WebSocketLogins.OnChanged += () => {
-
-                if (raServer is not null)
-                    RASignIns.ApplyLogins(raServer);
-
-                RecheckSSHSessions();
-
-            };
-
-            #endregion
-
-            #region The door of the WebSocket port
-
-            RASignIns = new WebSocketSignIns(
-                            Logins:               WebSocketLogins,
-                            ClientTrust:          ClientTrust,
-                            SignInBrake:          SignInBrake,
-                            Log:                  Log,
-                            Authentications:      () => raServerSettings.ClientAuthentication ?? RAServerConfiguration.DefaultClientAuthentication,
-                            OverTLS:              () => raServerTLS,
-                            ChecksRevocation:     () => raServerSettings.CheckCertificateRevocation == true,
-                            SaysSignIns:          () => true,
-                            InboundConnectionOf:  (server, name) => InboundConnectionOf(ProtocolVersion.PKI, name),
-                            LetInAsInbound:       LetInAsInbound,
-                            LetInOthers:          (connection, login, how, detail, byCertificate) =>
-                                                      $"'{login}' is no registration authority that connects here: no connection is written down that comes under that name",
-                            Words:                RAWords
-                        );
-
-            #endregion
-
-            #region The server
-
-            raServer = new StreamWebSocketServer(
-                           raServerSettings.Address,
-                           raServerSettings.TCPPort ?? RAServerConfiguration.DefaultTCPPort,
-                           [ PKIWireNames.Subprotocol ],
-                           $"OpenChargingCloud {Kind.Product} v{Version}",
-                           I18NString.Create($"The registration authorities of this {NodeNoun}"),
-                           null,
-                           RASignIns.ValidateCertificate,
-                           true,
-                           raServerSettings.CheckCertificateRevocation,
-                           TextLines: true
-                       );
-
-            // A UDP port is opened by nobody who did not ask for it.
-            raServer.AcceptHTTP3 = false;
-
-            raServer.OnValidateWebSocketConnection += RASignIns.Validate;
-            RASignIns.ApplyLogins(raServer);
-
-            raServer.OnStreamConnection += (connection, stream) => _ = ServeOverWebSocket(connection, stream);
-
-            #endregion
-
-            #region The messages over SSH, on the node's SSH server
-
-            raSSHSignIns = new LoginSSHSignIns(
-                               WebSocketLogins,
-                               PKIWireNames.SshSubsystem,
-                               () => pkiOverSSHServed,
-                               TimeProvider,
-                               () => SSHSubsystems.Select(subsystem => subsystem.Name)
-                           );
-
-            raSSHSignIns.OnNotice += (level, message) => Log.Log(level, message, "pki", "ra", "auth", "ssh");
-
-            AddSSHSignIns(raSSHSignIns);
-
-            #endregion
-
-            Log.Info(
-                raServerSettings.IsEnabled
-                    ? $"The WebSocket server of the PKI will listen on {raServerSettings.Address}:{raServerSettings.TCPPort}, " +
-                      $"speaking {PKIWireNames.Subprotocol}" +
-                      (raServerSettings.TakesSSH ? $", and over the SSH subsystem {PKIWireNames.SshSubsystem} as well." : ".")
-                    : "The WebSocket server of the PKI is switched off; no registration authority connects over a WebSocket or over SSH.",
-                "pki", "ra"
+            // A registration authority, and nothing else: it connects, and this
+            // PKI connects to nothing.
+            UseConnections(
+                new ConnectionRules {
+                    Types                  = [ ConnectionType.RegistrationAuthority ],
+                    Outbound               = false,
+                    OCPP1_6                = false,
+                    NamesTheNodeItLeadsTo  = false
+                },
+                $"pki@{Environment.MachineName}",
+                "pki"
             );
+
+            RAStreamServer = AddStreamServer(
+                                 new StreamServerProtocol(
+                                     Name:          PKIOverSSHLabel,
+                                     Version:       ProtocolVersion.PKI,
+                                     Subprotocols:  [ PKIWireNames.Subprotocol ],
+                                     SshSubsystem:  PKIWireNames.SshSubsystem,
+                                     Serve:         ServeRegistrationAuthority,
+                                     TextLines:     true
+                                 ),
+                                 new MessageServerSetup(
+                                     Configuration:   ReadTheRAServer(),
+                                     DefaultTCPPort:  DefaultRAServerPort,
+                                     Listener:        RAListener,
+                                     LoginNoun:       "registration authority",
+                                     Words:           RAWords,
+                                     LogTags:         [ "pki", "ra" ]
+                                 )
+                             );
 
         }
 
@@ -381,18 +255,18 @@ namespace cloud.charging.open.PKI
         /// the PKI starts.
         /// </summary>
         /// <exception cref="InvalidOperationException">When the section says something this PKI cannot do.</exception>
-        private RAServerConfiguration? ReadTheRAServer()
+        private MessageServerConfiguration? ReadTheRAServer()
         {
 
             if (!ConfigFile.TryLoadDocument(out var document, out _) ||
-                document[RAServerConfiguration.SectionName] is not JToken section ||
+                document[MessageServerConfiguration.DefaultSectionName] is not JToken section ||
                 section.Type == JTokenType.Null)
                 return null;
 
             if (section is not JObject json)
-                throw new InvalidOperationException($"'{ConfigFile.Path}': '{RAServerConfiguration.SectionName}' must be an object: the WebSocket server of the PKI.");
+                throw new InvalidOperationException($"'{ConfigFile.Path}': '{MessageServerConfiguration.DefaultSectionName}' must be an object: the WebSocket server of the PKI.");
 
-            if (!RAServerConfiguration.TryParse(json, out var configuration, out var error))
+            if (!MessageServerConfiguration.TryParse(json, MessageServerConfiguration.DefaultSectionName, out var configuration, out var error))
                 throw new InvalidOperationException($"'{ConfigFile.Path}': {error}");
 
             return configuration;
@@ -401,258 +275,23 @@ namespace cloud.charging.open.PKI
 
         #endregion
 
-        #region (private) StartRAServer() / StopRAServer()
+        #region (private) ServeRegistrationAuthority(Connection, CancellationToken)
 
         /// <summary>
-        /// Start listening for the registration authorities, where it is meant
-        /// to - and serve the messages over SSH, where the section says so.
+        /// Answer the messages of a PKI over the stream of lines of a
+        /// registration authority - let in by the stream server as the
+        /// connection it came in as - until it ends.
         /// </summary>
-        private async Task StartRAServer()
-        {
-
-            if (raServerStarted || !raServerSettings.IsEnabled || raServer is null)
-            {
-                SayWhichRAIsWaitedFor();
-                return;
-            }
-
-            var wantsTLS = (raServerSettings.ClientAuthentication ?? RAServerConfiguration.DefaultClientAuthentication).Any(authentication => authentication.IsOverTLS());
-
-            raServerTLS = wantsTLS && RAServerCertificate.Choose() is not null;
-
-            raServer.ServerCertificateChainSelector = raServerTLS
-                                                          ? (server, client) => RAServerCertificate.Current
-                                                          : null;
-
-            if (wantsTLS && !raServerTLS)
-                Log.Warning(
-                    "HTTP authentication over TLS or a TLS client certificate is configured, but there is no server certificate - so the " +
-                    "WebSocket port of the PKI is unencrypted and only HTTP authentication without TLS can be used on it. Make a TLS server " +
-                    $"identity for the listener '{RAListener}'; the port encrypts from the next start.",
-                    "pki", "ra", "tls"
-                );
-
-            try
-            {
-                await raServer.Start();
-            }
-            catch (SocketException problem)
-            {
-                throw new PortUnavailableException(
-                          raServerSettings.TCPPort ?? RAServerConfiguration.DefaultTCPPort,
-                          problem,
-                          RAServerPort
-                      );
-            }
-
-            raServerStarted = true;
-
-            Log.Notice(
-                $"The registration authorities connect to {(raServerTLS ? "wss" : "ws")}://{raServerSettings.Address}:{raServerSettings.TCPPort}/<its name> " +
-                $"({(raServerTLS ? "TLS" : "unencrypted")}, {WebSocketLogins.EnabledCount} login(s), {ClientTrust.EnabledCount} accepted chain(s)).",
-                "pki", "ra"
-            );
-
-            if (raServerSettings.TakesSSH)
-                ServePKIOverSSH();
-
-            SayWhichRAIsWaitedFor();
-
-        }
-
-        /// <summary>
-        /// Stop listening for the registration authorities: whoever is in is let go of.
-        /// </summary>
-        private async Task StopRAServer()
-        {
-
-            await rasStopping.CancelAsync();
-
-            if (!raServerStarted)
-                return;
-
-            raServerStarted = false;
-
-            StopServingPKIOverSSH();
-
-            if (raServer is not null)
-                await raServer.Shutdown($"The {NodeNoun} is shutting down.");
-
-            Log.Info("The WebSocket server of the PKI has stopped listening.", "pki", "ra");
-
-        }
-
-        #endregion
-
-        #region (private) ServePKIOverSSH() / StopServingPKIOverSSH()
-
-        private void ServePKIOverSSH()
-        {
-
-            if (pkiOverSSHServed)
-                return;
-
-            pkiOverSSHServed = true;
-
-            try
-            {
-                AddSSHSubsystem(new SSHSubsystem(
-                                    PKIWireNames.SshSubsystem,
-                                    PKIOverSSHLabel,
-                                    ServeOverSSH
-                                ));
-            }
-            catch (Exception e)
-            {
-                pkiOverSSHServed = false;
-                Log.Critical($"The messages of the PKI could not be served over SSH: {e.Message}", "pki", "ra", "ssh");
-                return;
-            }
-
-            if (!SSHEnabled)
-                Log.Warning($"The messages of the PKI over SSH are switched on, but the SSH server of this {NodeNoun} is off - so no registration authority can connect over SSH.",
-                            "pki", "ra", "ssh");
-
-            else
-                Log.Notice($"The registration authorities may connect over SSH as well: {SSHURL}, subsystem {PKIWireNames.SshSubsystem}, host key {SSHHostKey ?? "not known yet"}.",
-                           "pki", "ra", "ssh");
-
-        }
-
-        private void StopServingPKIOverSSH()
-        {
-
-            if (!pkiOverSSHServed)
-                return;
-
-            pkiOverSSHServed = false;
-
-            RemoveSSHSubsystem(PKIWireNames.SshSubsystem);
-
-        }
-
-        #endregion
-
-
-        #region (private) ServeOverSSH(Context, CancellationToken)
-
-        /// <summary>
-        /// One session of the subsystem of the messages of a PKI: let in where
-        /// its login is written down as a registration authority that connects
-        /// over SSH, and served until it ends.
-        /// </summary>
-        private async ValueTask ServeOverSSH(SshSubsystemContext  Context,
-                                             CancellationToken    CancellationToken)
-        {
-
-            var login  = Context.Session.Username;
-            var from   = Context.Session.Peer?.ToString() ?? "somewhere";
-
-            if (InboundConnectionOf(ProtocolVersion.PKI, login.ToString()) is not ConnectionEntry entry)
-            {
-                Log.Warning($"'{login}' asked for the messages of the PKI over SSH from {from}, and is no registration authority that connects here: no connection is written down that comes under that name.",
-                            "pki", "ra", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.IsSSH)
-            {
-                Log.Warning($"'{login}' connects to this {NodeNoun} over a WebSocket, and came over SSH from {from}.", "pki", "ra", "ssh", "auth");
-                return;
-            }
-
-            if (!entry.AutoConnect)
-            {
-                Log.Warning($"'{login}' is the name '{entry.Description.FirstText()}' comes under, a connection that is switched off.", "pki", "ra", "ssh", "auth");
-                return;
-            }
-
-            using var both = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken, rasStopping.Token);
-
-            await Serve(entry, login, Context.Channel.AsStream(), from, "SSH", both.Token);
-
-        }
-
-        #endregion
-
-        #region (private) ServeOverWebSocket(Connection, Stream)
-
-        /// <summary>
-        /// One WebSocket of the messages of a PKI, let in by its door as the
-        /// connection it came under: served until it ends.
-        /// </summary>
-        private async Task ServeOverWebSocket(WebSocketServerConnection  Connection,
-                                              WebSocketMessageStream     Stream)
-        {
-
-            if (Connection.TryGetCustomData(InboundConnectionKey) is not String id ||
-                Connections.Connections.FirstOrDefault(entry => entry.Id == id) is not ConnectionEntry entry ||
-                entry.InboundName is not String name)
-            {
-                // The door lets in nothing else; should it ever, nothing is served.
-                Log.Warning($"A WebSocket of the PKI from {Connection.RemoteSocket} came in as no registration authority that connects here, and is closed.", "pki", "ra", "auth");
-                Stream.Dispose();
-                return;
-            }
-
-            await Serve(entry,
-                        User_Id.Parse(name),
-                        Stream,
-                        Connection.RemoteSocket.ToString(),
-                        raServerTLS ? "WebSocket TLS" : "WebSocket",
-                        rasStopping.Token);
-
-        }
-
-        #endregion
-
-        #region (private) Serve(Entry, Login, Stream, From, Transport, CancellationToken)
-
-        /// <summary>
-        /// Answer the messages of a PKI over the given stream of lines to what
-        /// came in as the given connection, until it ends.
-        /// </summary>
-        private async Task Serve(ConnectionEntry    Entry,
-                                 User_Id            Login,
-                                 Stream             Stream,
-                                 String             From,
-                                 String             Transport,
-                                 CancellationToken  CancellationToken)
+        private async Task ServeRegistrationAuthority(StreamConnection   Connection,
+                                                      CancellationToken  CancellationToken)
         {
 
             await using var channel = new PKIMessageChannel(
-                                          Stream,
-                                          (action, payload, cancellationToken) => Answer(Entry, Login, action, payload)
+                                          Connection.Stream,
+                                          (action, payload, cancellationToken) => Answer(Connection.Connection, Connection.Login, action, payload)
                                       );
 
-            rasIn.     AddOrUpdate(Entry.Id,          1, (_, count) => count + 1);
-            raLoginsIn.AddOrUpdate(Login.ToString(),  1, (_, count) => count + 1);
-
-            Record(Entry, ConnectionStatus.Connected, $"'{Login}' is connected over {Transport}, speaking the messages of a PKI.");
-
-            Log.Info($"The registration authority '{Login}' connected from {From} over {Transport}.", "pki", "ra", "connections");
-
-            try
-            {
-                await channel.Ended.WaitAsync(CancellationToken);
-            }
-            catch (OperationCanceledException)
-            { }
-            finally
-            {
-
-                raLoginsIn.AddOrUpdate(Login.ToString(), 0, (_, count) => Math.Max(count - 1, 0));
-                var left = rasIn.AddOrUpdate(Entry.Id, 0, (_, count) => Math.Max(count - 1, 0));
-
-                Log.Info($"The registration authority '{Login}' is no longer connected over {Transport}.", "pki", "ra", "connections");
-
-                if (left == 0)
-                {
-                    rasIn.TryRemove(KeyValuePair.Create(Entry.Id, 0));
-                    SayWhichRAIsWaitedFor();
-                }
-
-            }
+            await channel.Ended.WaitAsync(CancellationToken);
 
         }
 
@@ -874,48 +513,6 @@ namespace cloud.charging.open.PKI
             var serial = RevocationReasons.NormalizedSerial(SerialNumber);
 
             return Store.Find().FirstOrDefault(certificate => RevocationReasons.NormalizedSerial(certificate.SerialNumber) == serial);
-
-        }
-
-        #endregion
-
-
-        #region (private) SayWhichRAIsWaitedFor()
-
-        /// <summary>
-        /// Say of every connection of a registration authority that is not in
-        /// now that it is waited for - or why nothing can come.
-        /// </summary>
-        private void SayWhichRAIsWaitedFor()
-        {
-
-            if (Connections is null)
-                return;
-
-            foreach (var entry in Connections.Connections.Where(entry => entry.Inbound).ToArray())
-            {
-
-                if (rasIn.ContainsKey(entry.Id))
-                    continue;
-
-                var name  = entry.InboundName;
-
-                var what  = !entry.AutoConnect
-                                ? $"'{name}' is not let in: this connection is switched off."
-                                : entry.IsSSH
-                                      ? pkiOverSSHServed && SSHEnabled
-                                            ? $"Waiting for '{name}' to connect over SSH."
-                                            : $"'{name}' can not connect: this {NodeNoun} serves no messages of a PKI over SSH."
-                                      : raServerStarted
-                                            ? $"Waiting for '{name}' to connect."
-                                            : $"'{name}' can not connect: the WebSocket server of this {NodeNoun} is not listening.";
-
-                if (ConnectionStates.TryGetValue(entry.Id, out var state) && state.Status == ConnectionStatus.Waiting && state.Said == what)
-                    continue;
-
-                Record(entry, ConnectionStatus.Waiting, what);
-
-            }
 
         }
 
