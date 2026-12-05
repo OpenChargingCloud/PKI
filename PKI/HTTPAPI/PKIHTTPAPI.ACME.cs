@@ -865,6 +865,11 @@ namespace cloud.charging.open.PKI
                                                            ? $"An order here names its profile: {String.Join(", ", settings.Profiles.Keys)}."
                                                            : $"'{profileName}' is no profile here: {String.Join(", ", settings.Profiles.Keys)}.");
 
+            // The profile chosen for an order that names none is associated
+            // with it, and the order says so (draft-ietf-acme-profiles-03,
+            // section 4) - where it has a name: the default has none.
+            profileName ??= settings.Profiles.FirstOrDefault(named => ReferenceEquals(named.Value, profile)).Key;
+
             #endregion
 
             #region The names
