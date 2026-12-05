@@ -1328,6 +1328,12 @@ namespace cloud.charging.open.PKI
                                      Select(rdn => rdn.GetSingleElementValue()).
                                      FirstOrDefault()?.TrimEnd('.');
 
+                // A common name of the empty string is none: RFC 5280 has one
+                // of a character at least, and Boulder reads "" as none. So
+                // win-acme sends it in a CSR of addresses alone.
+                if (commonName?.Length == 0)
+                    commonName = null;
+
                 var asked      = new HashSet<String>(sanNames, StringComparer.OrdinalIgnoreCase);
 
                 if (commonName is not null)

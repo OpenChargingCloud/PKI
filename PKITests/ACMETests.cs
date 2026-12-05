@@ -986,6 +986,54 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region AnEmptyCommonNameIsNone()
+
+        /// <summary>
+        /// A CSR of an address alone with a common name of the empty string,
+        /// as win-acme sends it, is signed: "" is no name asked for (I-1 of
+        /// the PKIConformanceTests), as Boulder reads it.
+        /// </summary>
+        [Test]
+        public async Task AnEmptyCommonNameIsNone()
+        {
+
+            await Started();
+
+            using var http    = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key     = ACMEAccountKey.Generate();
+            using var client  = NewClient(key);
+
+            await client.CreateAccountAsync();
+            await client.ObtainCertificateAsync(["127.0.0.1"], [ http01! ]);
+
+            // The address is proven for the account already: the order is ready.
+            var order       = await client.NewOrderAsync([ ACMEIdentifier.From("127.0.0.1") ]);
+            Assert.That(order.Status, Is.EqualTo("ready"));
+
+            // CN of an empty UTF8String, which X500DistinguishedNameBuilder
+            // refuses to write.
+            var subject     = new X500DistinguishedName([ 0x30, 0x0B, 0x31, 0x09, 0x30, 0x07, 0x06, 0x03, 0x55, 0x04, 0x03, 0x0C, 0x00 ]);
+
+            using var csrKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var request     = new CertificateRequest(subject, csrKey, HashAlgorithmName.SHA256);
+            var san         = new SubjectAlternativeNameBuilder();
+            san.AddIpAddress(System.Net.IPAddress.Loopback);
+            request.CertificateExtensions.Add(san.Build());
+
+            var der         = request.CreateSigningRequest();
+            Assert.That(CertificateRequest.LoadSigningRequest(der, HashAlgorithmName.SHA256).SubjectName.Name, Is.EqualTo("CN=\"\"").Or.EqualTo("CN="), "a common name of the empty string");
+
+            var (status, finalized, _) = await PostJWS(http, order.Finalize.ToString(),
+                                                       new JObject(new JProperty("csr", Base64Url.EncodeToString(der))),
+                                                       key, KeyId: client.AccountURL!.ToString());
+
+            Assert.That(status,                               Is.EqualTo(HttpStatusCode.OK), finalized?.ToString());
+            Assert.That(finalized!.Value<String>("status"),   Is.EqualTo("valid"));
+
+        }
+
+        #endregion
+
     }
 
 }
