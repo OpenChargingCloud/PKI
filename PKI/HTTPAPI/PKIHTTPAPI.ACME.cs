@@ -156,6 +156,11 @@ namespace cloud.charging.open.PKI
             acme.AddHandler(HTTPPath.Root + "directory",          ACMEDirectory,                 HTTPMethod.GET);
             acme.AddHandler(HTTPPath.Root + "new-nonce",          request => ACMENewNonce(request, HTTPStatusCode.OK),         HTTPMethod.HEAD);
             acme.AddHandler(HTTPPath.Root + "new-nonce",          request => ACMENewNonce(request, HTTPStatusCode.NoContent),  HTTPMethod.GET);
+
+            // RFC 8555, section 6.3: the directory and newNonce are fetched
+            // by POST-as-GET as well, signed by an account.
+            acme.AddHandler(HTTPPath.Root + "directory",          request => Task.FromResult(ACMEHandle(request, ACMEKey.Account, (request, jws) => PostAsGet(jws, ACMEDirectory(request).Result))),                           HTTPMethod.POST);
+            acme.AddHandler(HTTPPath.Root + "new-nonce",          request => Task.FromResult(ACMEHandle(request, ACMEKey.Account, (request, jws) => PostAsGet(jws, ACMENewNonce(request, HTTPStatusCode.NoContent).Result))), HTTPMethod.POST);
             acme.AddHandler(HTTPPath.Root + "renewal-info/{id}",  ACMERenewalInfo,               HTTPMethod.GET);
 
             ACMEPost(acme, "new-account",       ACMEKey.JWK,       (request, jws) => ACMENewAccount   (request, jws));
@@ -177,9 +182,34 @@ namespace cloud.charging.open.PKI
                               ACMEKey                                           Key,
                               Func<HTTPRequest, ACMERequest, HTTPResponse>      Handler)
 
-            => API.AddHandler(HTTPPath.Root + Path,
-                              request => Task.FromResult(ACMEHandle(request, Key, Handler)),
-                              HTTPMethod.POST);
+        {
+
+            API.AddHandler(HTTPPath.Root + Path,
+                           request => Task.FromResult(ACMEHandle(request, Key, Handler)),
+                           HTTPMethod.POST);
+
+            // RFC 8555, section 6.3: a GET of what is POSTed to, or fetched by
+            // POST-as-GET, is 405 and a problem of the type "malformed".
+            API.AddHandler(HTTPPath.Root + Path,
+                           request => Task.FromResult(ACMEProblemResponse(request,
+                                                                          PKI.ACME.Enabled
+                                                                              ? new ACMEProblem(405, "malformed", "This resource of ACME is POSTed to, or fetched by POST-as-GET - not by GET.")
+                                                                              : NoACME(),
+                                                                          Allow: "POST")),
+                           HTTPMethod.GET);
+
+        }
+
+        /// <summary>
+        /// The answer to a POST-as-GET of what is fetched by GET too: the
+        /// directory and newNonce.
+        /// </summary>
+        private static HTTPResponse PostAsGet(ACMERequest   JWS,
+                                              HTTPResponse  Answer)
+
+            => JWS.JWS.IsPostAsGet
+                   ? Answer
+                   : throw new ACMEProblem(400, "malformed", "This resource is fetched by POST-as-GET: a JWS with an empty payload.");
 
         private static String IdOfACME(HTTPRequest Request)
 
@@ -459,7 +489,7 @@ namespace cloud.charging.open.PKI
 
             if (settings.Profiles.Count > 0)
                 meta.Add(new JProperty("profiles", new JObject(settings.Profiles.OrderBy(profile => profile.Key, StringComparer.Ordinal).
-                                                                                  Select (profile => new JProperty(profile.Key, profile.Value.Description ?? $"A {profile.Value.Profile.InWords()} of {profile.Value.ValidDays} days.")))));
+                                                                                  Select (profile => new JProperty(profile.Key, DescriptionURL(profile.Value))))));
 
             var directory = new JObject(
                                 new JProperty("newNonce",     $"{base_}/new-nonce"),
@@ -479,6 +509,15 @@ namespace cloud.charging.open.PKI
                                    }.WithCommonSecurityHeaders().AsImmutable);
 
         }
+
+        /// <summary>
+        /// What the directory says of a profile: a URL, as
+        /// draft-ietf-acme-profiles-03, section 3, asks - of its description,
+        /// as a data URI, where the PKI has no page of it.
+        /// </summary>
+        private static String DescriptionURL(ACMEProfile Profile)
+
+            => "data:text/plain;charset=utf-8," + Uri.EscapeDataString(Profile.Description ?? $"A {Profile.Profile.InWords()} of {Profile.ValidDays} days.");
 
         /// <summary>
         /// HEAD and GET /acme/new-nonce: a nonce, in Replay-Nonce (RFC 8555,
@@ -545,6 +584,7 @@ namespace cloud.charging.open.PKI
             #region The external account binding
 
             ACMEExternalAccountKey? externalKey = null;
+            JObject?                bindingSent = null;
 
             if (payload["externalAccountBinding"] is JToken bindingToken && bindingToken.Type != JTokenType.Null)
             {
@@ -574,6 +614,10 @@ namespace cloud.charging.open.PKI
                 if (binding.Payload is null || ACMEJWS.Thumbprint(binding.Payload) != thumbprint)
                     throw new ACMEProblem(400, "malformed", "The external account binding binds another key than the one that signed.");
 
+                // Written back in the account object as it was sent (RFC 8555,
+                // section 7.3.4).
+                bindingSent = (JObject) bindingJSON.DeepClone();
+
             }
 
             else if (settings.ExternalAccountRequired)
@@ -589,7 +633,8 @@ namespace cloud.charging.open.PKI
                               PKI.ACMEState.Now,
                               agreed,
                               externalKey?.KeyId,
-                              externalKey?.CreatedBy
+                              externalKey?.CreatedBy,
+                              bindingSent
                           );
 
             if (!PKI.ACMEState.TryAdd(account, out var taken, out var error))
@@ -866,7 +911,8 @@ namespace cloud.charging.open.PKI
 
             #region The certificate it replaces (RFC 9773)
 
-            String? replaces = null;
+            String? replaces           = null;
+            String? replacesIdentifier = null;
 
             if (payload["replaces"] is JToken replacesToken && replacesToken.Type != JTokenType.Null)
             {
@@ -881,10 +927,17 @@ namespace cloud.charging.open.PKI
                 if (PKI.ACMEState.Issued(replaced.Id)?.AccountId != account.Id)
                     throw new ACMEProblem(403, "unauthorized", "\"replaces\" names a certificate this account was not signed.");
 
-                if (PKI.ACMEState.IsReplaced(replaced.Id))
-                    throw new ACMEProblem(409, "alreadyReplaced", $"The certificate '{replaced.CommonName}' ({replaced.Id}) was replaced already.");
+                // RFC 9773, section 5: they share a name at least.
+                if (!identifiers.Any(identifier => replaced.SubjectAlternativeNames.Contains(identifier.Value, StringComparer.OrdinalIgnoreCase)))
+                    throw new ACMEProblem(400, "malformed", $"\"replaces\" names a certificate of {String.Join(", ", replaced.SubjectAlternativeNames)}, none of which the order is for.");
 
-                replaces = replaced.Id;
+                // Replaced already, or about to be by an order that is not
+                // invalid.
+                if (PKI.ACMEState.IsReplaced(replaced.Id) || PKI.ACMEState.IsBeingReplaced(replaced.Id))
+                    throw new ACMEProblem(409, "alreadyReplaced", $"The certificate '{replaced.CommonName}' ({replaced.Id}) was replaced already, or is by another order.");
+
+                replaces           = replaced.Id;
+                replacesIdentifier = replacesToken.Value<String>();
 
             }
 
@@ -893,7 +946,9 @@ namespace cloud.charging.open.PKI
             if (PKI.ACMEState.PendingOrdersOf(account) >= ACMEState.MaxPendingOrders)
                 throw new ACMEProblem(429, "rateLimited", $"An account has {ACMEState.MaxPendingOrders} orders pending at most: finish or forget some first.");
 
-            var order = new ACMEOrder(ACMEState.NewId(), account, identifiers, profileName, profile, replaces, now + ACMEState.OrderLifetime);
+            var order = new ACMEOrder(ACMEState.NewId(), account, identifiers, profileName, profile, replaces, now + ACMEState.OrderLifetime) {
+                            ReplacesIdentifier = replacesIdentifier
+                        };
 
             foreach (var identifier in identifiers)
             {
@@ -958,6 +1013,28 @@ namespace cloud.charging.open.PKI
                         throw new ACMEProblem(400, "rejectedIdentifier", $"'{Value}' is no host name.");
                     }
 
+                    // RFC 8555, section 7.1.4: an "xn--" label is an A-label of
+                    // RFC 5890, which Punycode turns into a U-label and back.
+                    foreach (var label in proven.Split('.').Where(label => label.StartsWith("xn--", StringComparison.OrdinalIgnoreCase)))
+                    {
+
+                        Boolean aLabel;
+
+                        try
+                        {
+                            var idn = new System.Globalization.IdnMapping();
+                            aLabel  = idn.GetAscii(idn.GetUnicode(label)).Equals(label, StringComparison.OrdinalIgnoreCase);
+                        }
+                        catch (ArgumentException)
+                        {
+                            aLabel  = false;
+                        }
+
+                        if (!aLabel)
+                            throw new ACMEProblem(400, "rejectedIdentifier", $"'{label}' of '{Value}' is no A-label of an internationalized name.");
+
+                    }
+
                     identifier = new ACMEIdentifier("dns", name);
 
                     if (identifier.IsWildcard && !Settings.Challenges.Contains("dns-01"))
@@ -975,6 +1052,15 @@ namespace cloud.charging.open.PKI
 
                     if (!IPAddress.TryParse(Value.Trim(), out var address) || Value.Contains('/') || Value.Contains('%'))
                         throw new ACMEProblem(400, "malformed", $"'{Value}' is no address.");
+
+                    // RFC 8738, section 3: an address of IPv4 in dotted decimal,
+                    // four numbers without leading zeros - not "010.0.0.1",
+                    // which IPAddress reads as octal, nor "127.1" or "0x7f.0.0.1".
+                    if (!Value.Trim().Contains(':') &&
+                        !System.Text.RegularExpressions.Regex.IsMatch(Value.Trim(), @"^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$"))
+                    {
+                        throw new ACMEProblem(400, "malformed", $"'{Value}' is no address of IPv4 in dotted decimal (RFC 8738, section 3).");
+                    }
 
                     if (address.IsIPv4MappedToIPv6)
                         address = address.MapToIPv4();
@@ -1252,8 +1338,13 @@ namespace cloud.charging.open.PKI
                 if (!asked.SetEquals(ordered))
                     throw new ACMEProblem(400, "badCSR", $"The CSR asks for {String.Join(", ", asked.Order())}, and the order is for {String.Join(", ", ordered.Order())}.");
 
-                if (ACMEJWS.JWKOf(csr.PublicKey) is JObject csrKey && ACMEJWS.Thumbprint(csrKey) == account.Thumbprint)
-                    throw new ACMEProblem(400, "badCSR", "The key of a certificate is not the key of the account (RFC 8555, section 11.1).");
+                // RFC 8555, section 11.1: the key of no account - this one's
+                // or any other's.
+                if (ACMEJWS.JWKOf(csr.PublicKey) is JObject csrKey &&
+                    (ACMEJWS.Thumbprint(csrKey) == account.Thumbprint || PKI.ACMEState.AccountByThumbprint(ACMEJWS.Thumbprint(csrKey)) is not null))
+                {
+                    throw new ACMEProblem(400, "badCSR", "The key of a certificate is not the key of an account (RFC 8555, section 11.1).");
+                }
 
                 #endregion
 
@@ -1654,6 +1745,9 @@ namespace cloud.charging.open.PKI
             if (Account.AgreedToTerms)
                 json.Add(new JProperty("termsOfServiceAgreed", true));
 
+            if (Account.ExternalAccountBinding is JObject binding)
+                json.Add(new JProperty("externalAccountBinding", binding.DeepClone()));
+
             return json;
 
         }
@@ -1677,6 +1771,10 @@ namespace cloud.charging.open.PKI
 
                 if (Order.ProfileName is not null)
                     json.Add(new JProperty("profile", Order.ProfileName));
+
+                // RFC 9773, section 5: reflected as it was sent.
+                if (Order.ReplacesIdentifier is not null)
+                    json.Add(new JProperty("replaces", Order.ReplacesIdentifier));
 
                 if (Order.CertificateId is not null)
                     json.Add(new JProperty("certificate", $"{Base}/cert/{Order.CertificateId}"));
@@ -1796,7 +1894,8 @@ namespace cloud.charging.open.PKI
         }
 
         private HTTPResponse ACMEProblemResponse(HTTPRequest  Request,
-                                                 ACMEProblem  Problem)
+                                                 ACMEProblem  Problem,
+                                                 String?      Allow   = null)
         {
 
             var builder = new HTTPResponse.Builder(Request) {
@@ -1807,6 +1906,9 @@ namespace cloud.charging.open.PKI
 
             if (Problem.Location is not null)
                 builder.Set("Location", Problem.Location);
+
+            if (Allow is not null)
+                builder.Set("Allow", Allow);
 
             return WithACMEHeaders(builder, Request).AsImmutable;
 

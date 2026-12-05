@@ -55,6 +55,9 @@ namespace cloud.charging.open.PKI.Enrollment
         /// <summary>Who made that key: who vouches for the account.</summary>
         public String?          VouchedForBy        { get; }
 
+        /// <summary>The external account binding as it was sent, which the account object says again (RFC 8555, section 7.3.4).</summary>
+        public JObject?         ExternalAccountBinding  { get; }
+
         public ACMEAccount(String          Id,
                            JObject         JWK,
                            IEnumerable<String> Contacts,
@@ -62,7 +65,8 @@ namespace cloud.charging.open.PKI.Enrollment
                            DateTimeOffset  CreatedAt,
                            Boolean         AgreedToTerms,
                            String?         ExternalAccount,
-                           String?         VouchedForBy)
+                           String?         VouchedForBy,
+                           JObject?        ExternalAccountBinding = null)
         {
             this.Id               = Id;
             this.JWK              = JWK;
@@ -73,6 +77,7 @@ namespace cloud.charging.open.PKI.Enrollment
             this.AgreedToTerms    = AgreedToTerms;
             this.ExternalAccount  = ExternalAccount;
             this.VouchedForBy     = VouchedForBy;
+            this.ExternalAccountBinding = ExternalAccountBinding;
         }
 
         public JObject ToJSON()
@@ -85,7 +90,8 @@ namespace cloud.charging.open.PKI.Enrollment
                    new JProperty("createdAt",        CreatedAt.ToString("o")),
                    new JProperty("agreedToTerms",    AgreedToTerms),
                    new JProperty("externalAccount",  ExternalAccount),
-                   new JProperty("vouchedForBy",     VouchedForBy)
+                   new JProperty("vouchedForBy",     VouchedForBy),
+                   new JProperty("externalAccountBinding", ExternalAccountBinding)
                );
 
         public static ACMEAccount? TryParse(JToken JSON)
@@ -100,7 +106,8 @@ namespace cloud.charging.open.PKI.Enrollment
                            DateTimeOffset.Parse(JSON.Value<String>("createdAt")!, null, System.Globalization.DateTimeStyles.RoundtripKind),
                            JSON.Value<Boolean?>("agreedToTerms") ?? false,
                            JSON.Value<String>("externalAccount"),
-                           JSON.Value<String>("vouchedForBy")
+                           JSON.Value<String>("vouchedForBy"),
+                           JSON["externalAccountBinding"] as JObject
                        );
             }
             catch (Exception)
@@ -259,6 +266,9 @@ namespace cloud.charging.open.PKI.Enrollment
         public String?                        ProfileName     { get; }
         public ACMEProfile                    Profile         { get; }
         public String?                        Replaces        { get; }
+
+        /// <summary>The identifier of RFC 9773 of the certificate it replaces, as the order said it.</summary>
+        public String?                        ReplacesIdentifier  { get; init; }
         public DateTimeOffset                 Expires         { get; }
         public List<ACMEAuthorization>        Authorizations  { get; } = [];
         public String?                        CertificateId   { get; internal set; }
@@ -755,6 +765,20 @@ namespace cloud.charging.open.PKI.Enrollment
         {
             lock (Gate)
                 return issued.Values.Any(one => one.Replaces == CertificateId);
+        }
+
+        /// <summary>
+        /// Whether an order that is not invalid replaces the certificate -
+        /// which no other order does then (RFC 9773, section 5).
+        /// </summary>
+        public Boolean IsBeingReplaced(String CertificateId)
+        {
+
+            var now = Now;
+
+            lock (Gate)
+                return orders.Values.Any(order => order.Replaces == CertificateId && order.StatusAt(now) != "invalid");
+
         }
 
         public Boolean TryRecord(ACMEIssued                        Issued,

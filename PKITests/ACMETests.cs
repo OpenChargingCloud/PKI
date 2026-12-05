@@ -551,6 +551,15 @@ namespace cloud.charging.open.PKI.Tests
             Assert.That(pki.ACMEState.Accounts().Single().VouchedForBy, Is.EqualTo("registrar7"));
             Assert.That(pki.ACMEState.ExternalAccountKey(kid)!.BoundTo, Is.Not.Null);
 
+            // The account object has the binding as it was sent (RFC 8555,
+            // section 7.3.4) - S-6 of the PKIConformanceTests.
+            var (_, accountObject, _) = await PostJWS(http, client.AccountURL!.ToString(), null, accountKey, KeyId: client.AccountURL!.ToString());
+            var binding               = accountObject?["externalAccountBinding"] as JObject;
+
+            Assert.That(binding,                                                       Is.Not.Null, accountObject?.ToString());
+            Assert.That(binding!.Value<String>("protected"),                           Is.EqualTo(pki.ACMEState.Accounts().Single().ExternalAccountBinding!.Value<String>("protected")));
+            Assert.That(JObject.Parse(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(binding.Value<String>("protected")!))).Value<String>("kid"), Is.EqualTo(kid));
+
             // The key opened one account, and opens no other.
             using var another = NewClient();
             e = await Assert.ThrowsAsync<ACMEException>(() => another.CreateAccountAsync(EABKeyId: kid, EABHMACKey: hmac));
@@ -787,6 +796,189 @@ namespace cloud.charging.open.PKI.Tests
 
             Assert.That(finalizeStatus,           Is.EqualTo(HttpStatusCode.BadRequest));
             Assert.That(TypeOf(finalizeProblem),  Is.EqualTo("badCSR"));
+
+            #endregion
+
+        }
+
+        #endregion
+
+        #region TheResourcesAreFetchedAsRFC8555Asks()
+
+        /// <summary>
+        /// RFC 8555, section 6.3: a GET of what is POSTed to is 405 and a
+        /// problem of the type "malformed" (S-4 of the PKIConformanceTests),
+        /// and the directory and newNonce are fetched by POST-as-GET too (S-5).
+        /// </summary>
+        [Test]
+        public async Task TheResourcesAreFetchedAsRFC8555Asks()
+        {
+
+            await Started();
+
+            using var http    = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key     = ACMEAccountKey.Generate();
+            using var client  = NewClient(key);
+
+            await client.CreateAccountAsync();
+
+            var accountURL    = client.AccountURL!.ToString();
+            var directoryURL  = pki!.ACMEDirectoryAt();
+
+            #region S-4: a GET is 405 malformed
+
+            foreach (var resource in new[] { "new-account", "new-order", "revoke-cert", "key-change", "acct/abc", "order/abc", "authz/abc", "chall/abc", "finalize/abc", "cert/abc" })
+            {
+
+                using var answer = await http.GetAsync(directoryURL.Replace("/directory", "/" + resource));
+                var problem      = JObject.Parse(await answer.Content.ReadAsStringAsync());
+
+                Assert.That(answer.StatusCode,                         Is.EqualTo(HttpStatusCode.MethodNotAllowed), resource);
+                Assert.That(answer.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/problem+json"), resource);
+                Assert.That(TypeOf(problem),                           Is.EqualTo("malformed"),                     resource);
+                Assert.That(answer.Content.Headers.Allow,              Does.Contain("POST"),                        resource);
+
+            }
+
+            #endregion
+
+            #region S-5: the directory and newNonce by POST-as-GET
+
+            var (status, directory, _) = await PostJWS(http, directoryURL, null, key, KeyId: accountURL);
+
+            Assert.That(status,                                Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(directory?.Value<String>("newNonce"),  Does.EndWith("/acme/new-nonce"));
+
+            var (nonceStatus, _, nonceAnswer) = await PostJWS(http, directoryURL.Replace("/directory", "/new-nonce"), null, key, KeyId: accountURL);
+
+            Assert.That((Int32) nonceStatus,                          Is.InRange(200, 299));
+            Assert.That(nonceAnswer.Headers.Contains("Replay-Nonce"), Is.True);
+
+            var (_, problem2, _) = await PostJWS(http, directoryURL, new JObject(), key, KeyId: accountURL);
+            Assert.That(TypeOf(problem2), Is.EqualTo("malformed"), "a POST-as-GET has an empty payload");
+
+            #endregion
+
+        }
+
+        #endregion
+
+        #region WhatAnOrderSaysIsCheckedAsRFC8555And9773Ask()
+
+        /// <summary>
+        /// What an order says, checked: an "xn--" label that is no A-label
+        /// (S-8), an address not in dotted decimal (S-9), what it "replaces"
+        /// reflected (S-10) and replaced once and for one of its names (S-11),
+        /// a CSR of another account's key (S-7), and the profiles of the
+        /// directory as URLs (S-12).
+        /// </summary>
+        [Test]
+        public async Task WhatAnOrderSaysIsCheckedAsRFC8555And9773Ask()
+        {
+
+            await Started(sub => new JObject(
+                                     new JProperty("issuer",    sub),
+                                     new JProperty("profiles",  new JObject(
+                                                                    new JProperty("shortlived", new JObject(new JProperty("issuer", sub), new JProperty("validDays", 7), new JProperty("description", "A week, & no more.")))
+                                                                ))
+                                 ));
+
+            using var http      = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key       = ACMEAccountKey.Generate();
+            using var client    = NewClient(key);
+
+            await client.CreateAccountAsync();
+
+            var accountURL      = client.AccountURL!.ToString();
+            var newOrder        = pki!.ACMEDirectoryAt().Replace("/directory", "/new-order");
+
+            static JObject OrderOf(String Type, String Value, String? Replaces = null)
+            {
+                var order = new JObject(new JProperty("identifiers", new JArray(new JObject(new JProperty("type", Type), new JProperty("value", Value)))));
+                if (Replaces is not null)
+                    order["replaces"] = Replaces;
+                return order;
+            }
+
+            #region S-12: the profiles of the directory are URLs
+
+            var profiles = JObject.Parse(await http.GetStringAsync(pki.ACMEDirectoryAt()))["meta"]!["profiles"]!.Value<String>("shortlived");
+
+            Assert.That(Uri.IsWellFormedUriString(profiles, UriKind.Absolute), Is.True, profiles);
+            Assert.That(Uri.UnescapeDataString(profiles!), Is.EqualTo("data:text/plain;charset=utf-8,A week, & no more."));
+
+            #endregion
+
+            #region S-8: an "xn--" label is an A-label
+
+            var (status, problem, _) = await PostJWS(http, newOrder, OrderOf("dns", "xn--99999999999999.example.org"), key, KeyId: accountURL);
+            Assert.That(TypeOf(problem), Is.EqualTo("rejectedIdentifier"), problem?.ToString());
+
+            (status, _, _) = await PostJWS(http, newOrder, OrderOf("dns", "xn--mnchen-3ya.example.org"), key, KeyId: accountURL);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), "münchen.example.org");
+
+            #endregion
+
+            #region S-9: an address of IPv4 in dotted decimal
+
+            foreach (var written in new[] { "010.0.0.1", "127.1", "0x7f.0.0.1", "3221225985" })
+            {
+                (status, problem, _) = await PostJWS(http, newOrder, OrderOf("ip", written), key, KeyId: accountURL);
+                Assert.That(TypeOf(problem), Is.EqualTo("malformed"), written);
+            }
+
+            (status, _, _) = await PostJWS(http, newOrder, OrderOf("ip", "10.0.0.1"), key, KeyId: accountURL);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), "10.0.0.1");
+
+            #endregion
+
+            var certificate = await client.ObtainCertificateAsync(["localhost", "127.0.0.1"], [ http01! ]);
+            var replaces    = ACMEClient.CertificateIdentifier(certificate.Certificate)!;
+
+            #region S-11: one of its names, replaced once
+
+            (status, problem, _) = await PostJWS(http, newOrder, OrderOf("dns", "other.example.org", replaces), key, KeyId: accountURL);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.BadRequest), "an order of none of its names replaces nothing");
+
+            (status, var order, var answer) = await PostJWS(http, newOrder, OrderOf("dns", "localhost", replaces), key, KeyId: accountURL);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), order?.ToString());
+
+            (status, problem, _) = await PostJWS(http, newOrder, OrderOf("ip", "127.0.0.1", replaces), key, KeyId: accountURL);
+            Assert.That(status,           Is.EqualTo(HttpStatusCode.Conflict), "replaced by the order pending already");
+            Assert.That(TypeOf(problem),  Is.EqualTo("alreadyReplaced"));
+
+            #endregion
+
+            #region S-10: what it replaces, said again
+
+            Assert.That(order!.Value<String>("replaces"), Is.EqualTo(replaces), "in the response");
+
+            var (_, later, _) = await PostJWS(http, answer.Headers.Location!.ToString(), null, key, KeyId: accountURL);
+            Assert.That(later!.Value<String>("replaces"), Is.EqualTo(replaces), "in the order asked for later");
+
+            #endregion
+
+            #region S-7: a CSR of another account's key
+
+            var strangerKey     = ACMEAccountKey.Generate();
+            using var stranger  = NewClient(strangerKey);
+            await stranger.CreateAccountAsync();
+
+            using var ecdsa     = ECDsa.Create();
+            ecdsa.ImportFromPem(strangerKey.ToPem());
+
+            var request         = new CertificateRequest("CN=localhost", ecdsa, HashAlgorithmName.SHA256);
+            var san             = new SubjectAlternativeNameBuilder();
+            san.AddDnsName("localhost");
+            request.CertificateExtensions.Add(san.Build());
+
+            Assert.That(order.Value<String>("status"), Is.EqualTo("ready"));
+
+            (status, problem, _) = await PostJWS(http, order.Value<String>("finalize")!,
+                                                 new JObject(new JProperty("csr", Base64Url.EncodeToString(request.CreateSigningRequest()))),
+                                                 key, KeyId: accountURL);
+
+            Assert.That(TypeOf(problem), Is.EqualTo("badCSR"), "the key of another account is no key of a certificate");
 
             #endregion
 
