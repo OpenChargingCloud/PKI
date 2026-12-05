@@ -729,12 +729,13 @@ namespace cloud.charging.open.PKI
                 return false;
             }
 
-            var saved = addresses is null
-                            ? ConfigFile.TryMergeSection(ConfigSection, [], [ "publicURL" ], out Error)
-                            : ConfigFile.TryMergeSection(ConfigSection, new JObject(new JProperty("publicURL", addresses.PublicURL)), out Error);
-
-            if (!saved)
+            if (!ConfigFile.TryMergeSection(ConfigSection,
+                                            addresses is null ? [] : new JObject(new JProperty("publicURL", addresses.PublicURL)),
+                                            addresses is null ? [ "publicURL" ] : [],
+                                            out Error))
+            {
                 return false;
+            }
 
             Store.Addresses = addresses;
             Error = null;

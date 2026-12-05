@@ -861,10 +861,11 @@ namespace cloud.charging.open.PKI.Issuance
 
             Inspection = null;
 
-            var signatureValid = TryLoadCSR(CSR, out var request, out Error);
+            var signatureValid = true;
 
-            if (!signatureValid)
+            if (!TryLoadCSR(CSR, out var request, out Error))
             {
+                signatureValid = false;
                 if (!TryLoadCSR(CSR, out request, out _, SkipSignature: true))
                     return false;
                 Error = null;
