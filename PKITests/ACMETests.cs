@@ -1034,6 +1034,49 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region AnOrderWithoutAProfileSaysTheOneItGets()
+
+        /// <summary>
+        /// An order that names no profile, where there is one profile and no
+        /// default, is signed as that one - and says so (S-20 of the
+        /// PKIConformanceTests; draft-ietf-acme-profiles-03, section 4).
+        /// </summary>
+        [Test]
+        public async Task AnOrderWithoutAProfileSaysTheOneItGets()
+        {
+
+            await Started(sub => new JObject(
+                                     new JProperty("profiles",  new JObject(
+                                                                    new JProperty("shortlived", new JObject(new JProperty("issuer", sub), new JProperty("validDays", 7)))
+                                                                ))
+                                 ));
+
+            Assert.That(pki!.ACME.Default, Is.Null, "no default");
+
+            using var http    = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key     = ACMEAccountKey.Generate();
+            using var client  = NewClient(key);
+
+            await client.CreateAccountAsync();
+
+            var (status, order, answer) = await PostJWS(http, pki.ACMEDirectoryAt().Replace("/directory", "/new-order"),
+                                                        new JObject(new JProperty("identifiers", new JArray(new JObject(new JProperty("type", "ip"), new JProperty("value", "127.0.0.1"))))),
+                                                        key, KeyId: client.AccountURL!.ToString());
+
+            Assert.That(status,                           Is.EqualTo(HttpStatusCode.Created), order?.ToString());
+            Assert.That(order!.Value<String>("profile"),  Is.EqualTo("shortlived"), "in the response");
+
+            var (_, later, _) = await PostJWS(http, answer.Headers.Location!.ToString(), null, key, KeyId: client.AccountURL!.ToString());
+            Assert.That(later!.Value<String>("profile"),  Is.EqualTo("shortlived"), "in the order asked for later");
+
+            // And it is signed as that profile.
+            var certificate = await client.ObtainCertificateAsync(["localhost"], [ http01! ]);
+            Assert.That((certificate.NotAfter - certificate.NotBefore).TotalDays, Is.EqualTo(7).Within(1), "signed as the one profile");
+
+        }
+
+        #endregion
+
     }
 
 }
