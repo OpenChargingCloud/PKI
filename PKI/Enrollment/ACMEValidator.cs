@@ -97,7 +97,10 @@ namespace cloud.charging.open.PKI.Enrollment
 
             LookupTXT = async (name, cancellationToken) => {
 
-                var info = await DNSClient.Query(DomainName.Parse(name),
+                // "_acme-challenge" is no host name: its underscore is refused
+                // by DomainName, which would end every dns-01 challenge before
+                // a question is sent. A service name takes it.
+                var info = await DNSClient.Query(DNSServiceName.Parse(name),
                                                  [ DNSResourceRecordTypes.TXT ],
                                                  ForceUpdate:        true,
                                                  CancellationToken:  cancellationToken);
