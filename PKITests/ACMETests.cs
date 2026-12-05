@@ -155,12 +155,16 @@ namespace cloud.charging.open.PKI.Tests
 
         }
 
-        private ACMEClient NewClient(ACMEAccountKey? Key = null)
+        /// <param name="Key">The account key; a new one where none is given.</param>
+        /// <param name="AllowUnadvertisedProfiles">Whether the client asks for a profile the directory does not advertise all the same - to see what the server answers to it.</param>
+        private ACMEClient NewClient(ACMEAccountKey?  Key                         = null,
+                                     Boolean          AllowUnadvertisedProfiles   = false)
 
             => new (new Uri(pki!.ACMEDirectoryAt()),
                     Key ?? ACMEAccountKey.Generate(),
-                    PollInterval: TimeSpan.FromMilliseconds(100),
-                    PollTimeout:  TimeSpan.FromSeconds(20));
+                    PollInterval:               TimeSpan.FromMilliseconds(100),
+                    PollTimeout:                TimeSpan.FromSeconds(20),
+                    AllowUnadvertisedProfiles:  AllowUnadvertisedProfiles);
 
         /// <summary>
         /// What dns-01 of the tests answers with: TXT records in the zone.
@@ -430,7 +434,10 @@ namespace cloud.charging.open.PKI.Tests
                                                                 ))
                                  ));
 
-            using var client = NewClient();
+            // Asks for the profile the server does not offer all the same: the
+            // client would refuse it before the server sees it otherwise
+            // (draft-ietf-acme-profiles, section 4).
+            using var client = NewClient(AllowUnadvertisedProfiles: true);
             await client.CreateAccountAsync();
 
             var certificate = await client.ObtainCertificateAsync(["*.lab.example.org", "lab.example.org"], [ DNS01() ], Profile: "shortlived");
