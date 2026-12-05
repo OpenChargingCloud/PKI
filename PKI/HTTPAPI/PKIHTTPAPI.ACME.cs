@@ -1208,7 +1208,7 @@ namespace cloud.charging.open.PKI
 
                 try
                 {
-                    der = Base64Url.DecodeFromChars(payload.Value<String>("csr")!);
+                    der = ACMEJWS.Base64UrlDecode(payload.Value<String>("csr")!);
                     csr = CertificateRequest.LoadSigningRequest(der, HashAlgorithmName.SHA256, CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
                 }
                 // A key on a curve .NET does not know - and with CNG a point
@@ -1349,7 +1349,7 @@ namespace cloud.charging.open.PKI
 
             try
             {
-                x509 = X509CertificateLoader.LoadCertificate(Base64Url.DecodeFromChars(payload.Value<String>("certificate")!));
+                x509 = X509CertificateLoader.LoadCertificate(ACMEJWS.Base64UrlDecode(payload.Value<String>("certificate")!));
             }
             catch (Exception e) when (e is FormatException or CryptographicException)
             {
@@ -1493,8 +1493,8 @@ namespace cloud.charging.open.PKI
 
             try
             {
-                keyIdentifier = Base64Url.DecodeFromChars(parts[0]);
-                serial        = Base64Url.DecodeFromChars(parts[1]);
+                keyIdentifier = ACMEJWS.Base64UrlDecode(parts[0]);
+                serial        = ACMEJWS.Base64UrlDecode(parts[1]);
             }
             catch (FormatException)
             {

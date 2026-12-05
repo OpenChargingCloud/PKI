@@ -182,7 +182,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             try
             {
-                json = JsonConvert.DeserializeObject<JObject>(Body, new JsonSerializerSettings { DateParseHandling = DateParseHandling.None, MaxDepth = 16 })
+                json = JSONOf(Body) as JObject
                            ?? throw new ACMEProblem(400, "malformed", "The body is no JWS.");
             }
             catch (JsonException)
@@ -225,17 +225,18 @@ namespace cloud.charging.open.PKI.Enrollment
             try
             {
 
-                header    = JObject.Parse(Encoding.UTF8.GetString(Base64Url.DecodeFromChars(protectedText)));
-                signature = Base64Url.DecodeFromChars(JSON.Value<String>("signature")!);
+                header    = JSONOf(Encoding.UTF8.GetString(Base64UrlDecode(protectedText))) as JObject
+                                ?? throw new ACMEProblem(400, "malformed", "The protected header is no JSON object.");
+                signature = Base64UrlDecode(JSON.Value<String>("signature")!);
 
                 if (payloadText.Length > 0)
                 {
 
-                    var text = Encoding.UTF8.GetString(Base64Url.DecodeFromChars(payloadText));
+                    var text = Encoding.UTF8.GetString(Base64UrlDecode(payloadText));
 
                     // A payload that is no object is one no resource of ACME
                     // reads - but for "{}", which is an object.
-                    payload  = JsonConvert.DeserializeObject<JToken>(text, new JsonSerializerSettings { DateParseHandling = DateParseHandling.None, MaxDepth = 16 }) as JObject
+                    payload  = JSONOf(text) as JObject
                                    ?? throw new ACMEProblem(400, "malformed", "The payload is no JSON object.");
 
                 }
@@ -249,6 +250,21 @@ namespace cloud.charging.open.PKI.Enrollment
             {
                 throw new ACMEProblem(400, "malformed", "The protected header, the payload or the signature is not base64url of what it should be.");
             }
+
+            // RFC 8555, section 6.2: no Unencoded Payload Option of RFC 7797.
+            // And ACME has no extension a JWS would name as critical: one it
+            // names is one not understood, and the JWS is invalid (RFC 7515,
+            // section 4.1.11).
+            if (header.ContainsKey("b64") || header.ContainsKey("crit"))
+                throw new ACMEProblem(400, "malformed", "A request of ACME has no \"b64\" and no \"crit\" in its protected header.");
+
+            // What is there counts, whatever it is: a "jwk" that is no key
+            // beside a "kid" is a "jwk" beside a "kid" all the same.
+            if (header.ContainsKey("jwk") && header["jwk"]!.Type != JTokenType.Object)
+                throw new ACMEProblem(400, "malformed", "The \"jwk\" of a request is a JSON object.");
+
+            if (header.ContainsKey("kid") && header["kid"]!.Type != JTokenType.String)
+                throw new ACMEProblem(400, "malformed", "The \"kid\" of a request is a string, the URL of an account.");
 
             var jws = new ACMEJWS(protectedText, payloadText, signature, header, payload);
 
@@ -498,6 +514,62 @@ namespace cloud.charging.open.PKI.Enrollment
         #endregion
 
 
+        #region (static) Base64UrlDecode(Text)
+
+        /// <summary>
+        /// The bytes of base64url as RFC 8555, section 5, and RFC 7515,
+        /// section 2, have it: of its alphabet alone, without padding,
+        /// whitespace or anything else - which Base64Url.DecodeFromChars
+        /// would take or skip.
+        /// </summary>
+        /// <exception cref="FormatException">Where it is not.</exception>
+        public static Byte[] Base64UrlDecode(String Text)
+        {
+
+            foreach (var c in Text)
+            {
+                if (!(c is >= 'A' and <= 'Z' or >= 'a' and <= 'z' or >= '0' and <= '9' or '-' or '_'))
+                    throw new FormatException("base64url has no padding, no whitespace and nothing else but its alphabet.");
+            }
+
+            return Base64Url.DecodeFromChars(Text);
+
+        }
+
+        #endregion
+
+        #region (private static) JSONOf(Text)
+
+        /// <summary>
+        /// The JSON value of a text that is one, completely: not cut short,
+        /// nothing after it, and no NUL anywhere - which the serializer of
+        /// Newtonsoft would read past (RFC 8259, section 2; RFC 7515,
+        /// section 5.2, step 3).
+        /// </summary>
+        /// <exception cref="JsonException">Where it is no JSON text.</exception>
+        private static JToken JSONOf(String Text)
+        {
+
+            if (Text.Contains('\0'))
+                throw new JsonReaderException("A JSON text has no NUL.");
+
+            using var reader = new JsonTextReader(new StringReader(Text)) {
+                                   DateParseHandling   = DateParseHandling.None,
+                                   FloatParseHandling  = FloatParseHandling.Decimal,
+                                   MaxDepth            = 16
+                               };
+
+            var json = JToken.ReadFrom(reader);
+
+            if (reader.Read())
+                throw new JsonReaderException("A JSON text is one value, and nothing after it.");
+
+            return json;
+
+        }
+
+        #endregion
+
         #region (private static) StringOf(JSON, Member)
 
         /// <summary>
@@ -541,8 +613,8 @@ namespace cloud.charging.open.PKI.Enrollment
             try
             {
 
-                var x = Base64Url.DecodeFromChars(StringOf(JWK, "x") ?? "");
-                var y = Base64Url.DecodeFromChars(StringOf(JWK, "y") ?? "");
+                var x = Base64UrlDecode(StringOf(JWK, "x") ?? "");
+                var y = Base64UrlDecode(StringOf(JWK, "y") ?? "");
 
                 if (x.Length != length || y.Length != length)
                     throw new ACMEProblem(400, "badPublicKey", $"A point of {crv} has coordinates of {length} bytes.");
@@ -583,8 +655,8 @@ namespace cloud.charging.open.PKI.Enrollment
             try
             {
 
-                var n = Base64Url.DecodeFromChars(StringOf(JWK, "n") ?? "");
-                var e = Base64Url.DecodeFromChars(StringOf(JWK, "e") ?? "");
+                var n = Base64UrlDecode(StringOf(JWK, "n") ?? "");
+                var e = Base64UrlDecode(StringOf(JWK, "e") ?? "");
 
                 var bits = (n.Length - (n.Length > 0 && n[0] == 0 ? 1 : 0)) * 8;
 
