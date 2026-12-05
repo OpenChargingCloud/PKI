@@ -725,6 +725,75 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region WhatNoServerKnowsIsAProblemOfACME_NotA500()
+
+        /// <summary>
+        /// A reason of revocation beyond 32 bits (S-18 of the
+        /// PKIConformanceTests) and a CSR of a key on a curve nobody knows
+        /// (S-19) are problems of ACME, not a 500 serverInternal.
+        /// </summary>
+        [Test]
+        public async Task WhatNoServerKnowsIsAProblemOfACME_NotA500()
+        {
+
+            await Started();
+
+            using var http    = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key     = ACMEAccountKey.Generate();
+            using var client  = NewClient(key);
+
+            await client.CreateAccountAsync();
+
+            var certificate = await client.ObtainCertificateAsync(["localhost"], [ http01! ]);
+            var accountURL  = client.AccountURL!.ToString();
+
+            #region S-18: a reason beyond 32 bits
+
+            var revokeCert = pki!.ACMEDirectoryAt().Replace("/directory", "/revoke-cert");
+
+            foreach (var reason in new[] { 1L << 32, Int64.MaxValue })
+            {
+
+                var (status, problem, _) = await PostJWS(http, revokeCert,
+                                                         new JObject(new JProperty("certificate", Base64Url.EncodeToString(certificate.Certificate.RawData)),
+                                                                     new JProperty("reason",      reason)),
+                                                         key, KeyId: accountURL);
+
+                Assert.That(status,           Is.EqualTo(HttpStatusCode.BadRequest), reason.ToString());
+                Assert.That(TypeOf(problem),  Is.EqualTo("badRevocationReason"),     reason.ToString());
+
+            }
+
+            #endregion
+
+            #region S-19: a CSR of a key on a curve nobody knows
+
+            // The names are proven for the account already: the order is ready.
+            var order = await client.NewOrderAsync([ ACMEIdentifier.From("localhost") ]);
+            Assert.That(order.Status, Is.EqualTo("ready"));
+
+            using var csrKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var der          = new CertificateRequest("CN=localhost", csrKey, HashAlgorithmName.SHA256).CreateSigningRequest();
+
+            // P-256, 1.2.840.10045.3.1.7, becomes 1.2.840.10045.3.1.11.
+            var p256         = new Byte[] { 0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07 };
+            var at           = der.AsSpan().IndexOf(p256);
+            Assert.That(at, Is.GreaterThan(0));
+            der[at + p256.Length - 1] = 0x0B;
+
+            var (finalizeStatus, finalizeProblem, _) = await PostJWS(http, order.Finalize.ToString(),
+                                                                     new JObject(new JProperty("csr", Base64Url.EncodeToString(der))),
+                                                                     key, KeyId: accountURL);
+
+            Assert.That(finalizeStatus,           Is.EqualTo(HttpStatusCode.BadRequest));
+            Assert.That(TypeOf(finalizeProblem),  Is.EqualTo("badCSR"));
+
+            #endregion
+
+        }
+
+        #endregion
+
     }
 
 }

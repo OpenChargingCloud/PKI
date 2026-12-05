@@ -156,7 +156,7 @@ namespace cloud.charging.open.PKI.Enrollment
             this.Signature      = Signature;
             this.Header         = Header;
             this.Payload        = Payload;
-            this.Algorithm      = Header.Value<String>("alg") ?? "";
+            this.Algorithm      = StringOf(Header, "alg") ?? "";
             this.JWK            = Header["jwk"] as JObject;
             this.KeyId          = Header["kid"]?.Type == JTokenType.String ? Header.Value<String>("kid") : null;
             this.Nonce          = Header["nonce"]?.Type == JTokenType.String ? Header.Value<String>("nonce") : null;
@@ -351,7 +351,7 @@ namespace cloud.charging.open.PKI.Enrollment
         public static String Thumbprint(JObject JWK)
         {
 
-            var kty = JWK.Value<String>("kty");
+            var kty = StringOf(JWK, "kty");
 
             var canonical = kty switch {
                                 "EC"  => $"{{\"crv\":{Quoted(JWK, "crv")},\"kty\":\"EC\",\"x\":{Quoted(JWK, "x")},\"y\":{Quoted(JWK, "y")}}}",
@@ -379,7 +379,7 @@ namespace cloud.charging.open.PKI.Enrollment
         /// </summary>
         public static void Check(JObject JWK)
         {
-            switch (JWK.Value<String>("kty"))
+            switch (StringOf(JWK, "kty"))
             {
 
                 case "EC":
@@ -413,7 +413,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
                 Byte[] spki;
 
-                switch (JWK.Value<String>("kty"))
+                switch (StringOf(JWK, "kty"))
                 {
 
                     case "EC":
@@ -498,16 +498,32 @@ namespace cloud.charging.open.PKI.Enrollment
         #endregion
 
 
+        #region (private static) StringOf(JSON, Member)
+
+        /// <summary>
+        /// A member of a header or a JWK where it is a string, and null where
+        /// it is missing or anything else - an array, an object, a number too
+        /// large for Value&lt;String&gt;, which would throw and be a 500.
+        /// </summary>
+        private static String? StringOf(JObject  JSON,
+                                        String   Member)
+
+            => JSON[Member] is JValue { Type: JTokenType.String, Value: String text }
+                   ? text
+                   : null;
+
+        #endregion
+
         #region (private static) ECKeyOf(JWK, Algorithm) / RSAKeyOf(JWK)
 
         private static ECDsa ECKeyOf(JObject  JWK,
                                      String?  Algorithm)
         {
 
-            if (JWK.Value<String>("kty") != "EC")
+            if (StringOf(JWK, "kty") != "EC")
                 throw new ACMEProblem(400, "badPublicKey", $"{Algorithm} is signed with a key of EC.");
 
-            var crv = JWK.Value<String>("crv");
+            var crv = StringOf(JWK, "crv");
 
             var (curve, length, algorithm) = crv switch {
                                                  "P-256" => (ECCurve.NamedCurves.nistP256, 32, "ES256"),
@@ -525,17 +541,33 @@ namespace cloud.charging.open.PKI.Enrollment
             try
             {
 
-                var x = Base64Url.DecodeFromChars(JWK.Value<String>("x") ?? "");
-                var y = Base64Url.DecodeFromChars(JWK.Value<String>("y") ?? "");
+                var x = Base64Url.DecodeFromChars(StringOf(JWK, "x") ?? "");
+                var y = Base64Url.DecodeFromChars(StringOf(JWK, "y") ?? "");
 
                 if (x.Length != length || y.Length != length)
                     throw new ACMEProblem(400, "badPublicKey", $"A point of {crv} has coordinates of {length} bytes.");
 
-                // ECDsa.Create checks that the point is on the curve.
-                return ECDsa.Create(new ECParameters { Curve = curve, Q = new ECPoint { X = x, Y = y } });
+                // ECDsa.Create checks that the point is on the curve: OpenSSL
+                // throws a CryptographicException, CNG a PlatformNotSupported-
+                // Exception - or nothing yet, until the key is used. Exporting
+                // it makes CNG look at it here, where a point off the curve is
+                // badPublicKey rather than a 500 later.
+                var key = ECDsa.Create(new ECParameters { Curve = curve, Q = new ECPoint { X = x, Y = y } });
+
+                try
+                {
+                    key.ExportParameters(false);
+                }
+                catch
+                {
+                    key.Dispose();
+                    throw;
+                }
+
+                return key;
 
             }
-            catch (Exception e) when (e is FormatException or CryptographicException)
+            catch (Exception e) when (e is FormatException or CryptographicException or PlatformNotSupportedException)
             {
                 throw new ACMEProblem(400, "badPublicKey", $"The key is no point of {crv}.");
             }
@@ -545,14 +577,14 @@ namespace cloud.charging.open.PKI.Enrollment
         private static RSA RSAKeyOf(JObject JWK)
         {
 
-            if (JWK.Value<String>("kty") != "RSA")
+            if (StringOf(JWK, "kty") != "RSA")
                 throw new ACMEProblem(400, "badPublicKey", "RS256 and PS256 are signed with a key of RSA.");
 
             try
             {
 
-                var n = Base64Url.DecodeFromChars(JWK.Value<String>("n") ?? "");
-                var e = Base64Url.DecodeFromChars(JWK.Value<String>("e") ?? "");
+                var n = Base64Url.DecodeFromChars(StringOf(JWK, "n") ?? "");
+                var e = Base64Url.DecodeFromChars(StringOf(JWK, "e") ?? "");
 
                 var bits = (n.Length - (n.Length > 0 && n[0] == 0 ? 1 : 0)) * 8;
 

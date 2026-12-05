@@ -1211,7 +1211,9 @@ namespace cloud.charging.open.PKI
                     der = Base64Url.DecodeFromChars(payload.Value<String>("csr")!);
                     csr = CertificateRequest.LoadSigningRequest(der, HashAlgorithmName.SHA256, CertificateRequestLoadOptions.UnsafeLoadCertificateExtensions);
                 }
-                catch (Exception e) when (e is FormatException or CryptographicException)
+                // A key on a curve .NET does not know - and with CNG a point
+                // off its curve - is a PlatformNotSupportedException.
+                catch (Exception e) when (e is FormatException or CryptographicException or PlatformNotSupportedException)
                 {
                     throw new ACMEProblem(400, "badCSR", "\"csr\" is no CSR whose signature holds.");
                 }
@@ -1398,7 +1400,13 @@ namespace cloud.charging.open.PKI
                 #endregion
 
                 var reasonToken = payload["reason"];
-                var reason      = reasonToken is null || reasonToken.Type == JTokenType.Null ? 0 : reasonToken.Type == JTokenType.Integer ? reasonToken.Value<Int32>() : -1;
+                // An integer beyond 32 bits is no reason either, rather than an
+                // overflow and a 500.
+                var reason      = reasonToken is null || reasonToken.Type == JTokenType.Null
+                                      ? 0
+                                      : reasonToken is JValue { Type: JTokenType.Integer, Value: Int64 code } && code is >= 0 and <= Int32.MaxValue
+                                            ? (Int32) code
+                                            : -1;
 
                 if (!ACMERevocationReasons.Contains(reason))
                     throw new ACMEProblem(400, "badRevocationReason", $"A certificate is revoked over ACME for one of the reasons {String.Join(", ", ACMERevocationReasons)} of RFC 5280.");
