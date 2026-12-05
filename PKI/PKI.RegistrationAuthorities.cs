@@ -218,7 +218,6 @@ namespace cloud.charging.open.PKI
                 new ConnectionRules {
                     Types                  = [ ConnectionType.RegistrationAuthority ],
                     Outbound               = false,
-                    OCPP1_6                = false,
                     NamesTheNodeItLeadsTo  = false
                 },
                 $"pki@{Environment.MachineName}",
