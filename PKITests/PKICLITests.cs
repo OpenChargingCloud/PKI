@@ -405,7 +405,7 @@ namespace cloud.charging.open.PKI.Tests
             Assert.That(list[0],   Does.Contain("csms.example.org").And.Contain("keyCompromise").And.Contain("below 'CLI Root'").And.Contain(server.Id[..16]));
             Assert.That(list[1],   Is.EqualTo("1 certificate(s) revoked."));
 
-            Assert.That(await Run(cli, $"pkiShow {server.Id[..12]}"), Has.Some.Matches<String>(line => line.StartsWith("  revoked      ") && line.EndsWith(" for keyCompromise")));
+            Assert.That(await Run(cli, $"pkiShow {server.Id[..12]}"), Has.Some.Matches<String>(line => line is not null && line.StartsWith("  revoked      ") && line.EndsWith(" for keyCompromise")));
             Assert.That(await Run(cli, "pki csms"),                   Has.Some.Contains("revoked"));
 
             Assert.That((await Run(cli, $"pkiRevoke {server.Id[..12]} superseded")).Single(), Does.Contain("was revoked already"));
