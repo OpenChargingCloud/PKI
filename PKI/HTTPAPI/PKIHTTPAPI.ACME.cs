@@ -555,15 +555,20 @@ namespace cloud.charging.open.PKI
 
             #region The account the key has already
 
-            if (PKI.ACMEState.AccountByThumbprint(thumbprint) is ACMEAccount existing)
+            // 200 and the account's URL (RFC 8555, section 7.3.1) - or 401
+            // where it is no longer valid.
+            HTTPResponse Existing(ACMEAccount Account)
             {
 
-                if (existing.Status != "valid")
-                    throw new ACMEProblem(401, "unauthorized", $"The account of this key is {existing.Status}.");
+                if (Account.Status != "valid")
+                    throw new ACMEProblem(401, "unauthorized", $"The account of this key is {Account.Status}.");
 
-                return ACMEJSONResponse(Request, HTTPStatusCode.OK, AccountJSON(existing, JWS.Base), AccountURL(existing, JWS.Base));
+                return ACMEJSONResponse(Request, HTTPStatusCode.OK, AccountJSON(Account, JWS.Base), AccountURL(Account, JWS.Base));
 
             }
+
+            if (PKI.ACMEState.AccountByThumbprint(thumbprint) is ACMEAccount existing)
+                return Existing(existing);
 
             if (payload["onlyReturnExisting"]?.Type == JTokenType.Boolean && payload.Value<Boolean>("onlyReturnExisting"))
                 throw new ACMEProblem(400, "accountDoesNotExist", "This key has no account here.");
@@ -638,9 +643,20 @@ namespace cloud.charging.open.PKI
                           );
 
             if (!PKI.ACMEState.TryAdd(account, out var taken, out var error))
+            {
+
+                // Another request of the key, at the same time, opened its
+                // account since it was looked for above: this one is answered
+                // as it would be one after the other, with that account (RFC
+                // 8555, section 7.3.1) - S-21 of the PKIConformanceTests.
+                if (taken && PKI.ACMEState.AccountByThumbprint(thumbprint) is ACMEAccount opened)
+                    return Existing(opened);
+
                 throw taken
                           ? new ACMEProblem(401, "unauthorized", error)
                           : new ACMEProblem(500, "serverInternal", error);
+
+            }
 
             Log.Notice($"ACME: the account '{account.Id}' was opened{ContactsOf(account)}" +
                        (externalKey is null ? "" : $", with the key '{externalKey.KeyId}' of '{externalKey.CreatedBy}'") + ".",

@@ -1084,6 +1084,71 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region RequestsOfOneKeyAtOnceAreAnswered200ButTheFirst()
+
+        /// <summary>
+        /// Requests of one key that arrive at once open one account, and every
+        /// one but the request that opened it is answered 200 with its URL, as
+        /// it would be one after the other (RFC 8555, section 7.3.1) - S-21 of
+        /// the PKIConformanceTests. Each request carries a binding of a key of
+        /// its own, whose JWK has white space in it: the PKI reads it between
+        /// looking for the key's account and opening one, which widens the
+        /// window of the race so that most rounds meet it.
+        /// </summary>
+        [Test]
+        public async Task RequestsOfOneKeyAtOnceAreAnswered200ButTheFirst()
+        {
+
+            await Started();
+
+            using var http  = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+            var       url   = pki!.ACMEDirectoryAt().Replace("/directory", "/new-account");
+
+            JObject Binding(Enrollment.ACMEExternalAccountKey Key, String JWK)
+            {
+                var protected_ = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(new JObject(new JProperty("alg", "HS256"), new JProperty("kid", Key.KeyId), new JProperty("url", url)).ToString(Formatting.None)));
+                var payload    = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(JWK));
+                var signature  = Base64Url.EncodeToString(HMACSHA256.HashData(Key.MACKey, Encoding.ASCII.GetBytes($"{protected_}.{payload}")));
+                return new JObject(new JProperty("protected", protected_), new JProperty("payload", payload), new JProperty("signature", signature));
+            }
+
+            for (var round = 1; round <= 5; round++)
+            {
+
+                using var key       = ACMEAccountKey.Generate();
+                var       jwk       = key.JWK.ToString(Formatting.None).Insert(1, new String(' ', 256_000));
+                var       payloads  = new List<JObject>();
+
+                for (var i = 0; i < 16; i++)
+                {
+                    Assert.That(pki.ACMEState.TryNewExternalAccountKey($"round {round}, {i}", "tests", out var binding, out var error), Is.True, error);
+                    payloads.Add(new JObject(new JProperty("termsOfServiceAgreed", true), new JProperty("externalAccountBinding", Binding(binding!, jwk))));
+                }
+
+                // A nonce each, fetched at once - which opens as many
+                // connections - and then the requests let go together.
+                var nonces   = await Task.WhenAll(payloads.Select(_ => NonceOf(http, url)));
+                var go       = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var sends    = payloads.Select(async (payload, i) => {
+                                                   await go.Task;
+                                                   return await PostJWS(http, url, payload, key, Nonce: nonces[i]);
+                                               }).ToArray();
+
+                go.SetResult();
+
+                var answers  = await Task.WhenAll(sends);
+                var shown    = $"round {round}: " + String.Join(", ", answers.Select(answer => $"{(Int32) answer.Status} {answer.Body?.Value<String>("detail")}"));
+
+                Assert.That(answers.Count(answer => answer.Status == HttpStatusCode.Created),               Is.EqualTo(1),                                             shown);
+                Assert.That(answers.Select(answer => answer.Status),                                        Is.All.AnyOf(HttpStatusCode.OK, HttpStatusCode.Created),  shown);
+                Assert.That(answers.Select(answer => answer.Response.Headers.Location).Distinct().Count(),  Is.EqualTo(1),                                             shown);
+
+            }
+
+        }
+
+        #endregion
+
     }
 
 }
