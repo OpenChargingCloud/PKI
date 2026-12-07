@@ -428,6 +428,61 @@ namespace cloud.charging.open.PKI.Issuance
         }
 
         /// <summary>
+        /// The other chains of a certificate, as PEM: one through each cross
+        /// certificate of its issuer - a certificate of this store of the same
+        /// subject and key as the issuer, signed by another CA (<see cref="TryCrossSign"/>)
+        /// - the certificate first, and without a root; none where its issuer
+        /// has no cross certificate. What ACME offers as "alternate" (RFC 8555,
+        /// section 7.4.2).
+        /// </summary>
+        public IReadOnlyList<String> AlternateChainsPEM(String Id)
+        {
+
+            if (Get(Id) is not IssuedCertificate certificate || certificate.IssuerId is null || Get(certificate.IssuerId) is not IssuedCertificate issuer)
+                return [];
+
+            using var issuerX509 = Load(issuer.Id);
+
+            if (issuerX509 is null)
+                return [];
+
+            List<IssuedCertificate> candidates;
+
+            lock (gate)
+            {
+                candidates = [.. certificates.Values.Where(other => other.Id != issuer.Id && other.Profile.IsCA())];
+            }
+
+            var chains = new List<String>();
+
+            foreach (var candidate in candidates.OrderBy(candidate => candidate.Id, StringComparer.Ordinal))
+            {
+
+                using var x509 = Load(candidate.Id);
+
+                if (x509 is null ||
+                    !x509.SubjectName.RawData.AsSpan().SequenceEqual(issuerX509.SubjectName.RawData) ||
+                    !x509.PublicKey.ExportSubjectPublicKeyInfo().AsSpan().SequenceEqual(issuerX509.PublicKey.ExportSubjectPublicKeyInfo()))
+                {
+                    continue;
+                }
+
+                var builder = new StringBuilder();
+
+                builder.Append(CertificatePEM(certificate.Id)?.TrimEnd()).Append('\n');
+
+                foreach (var above in Chain(candidate.Id).Where(above => above.Profile != CertificateProfile.RootCA || above.Id == candidate.Id))
+                    builder.Append(CertificatePEM(above.Id)?.TrimEnd()).Append('\n');
+
+                chains.Add(builder.ToString());
+
+            }
+
+            return chains;
+
+        }
+
+        /// <summary>
         /// The certificate and the sub-CAs above it, as PEM, the certificate
         /// first and without the root: what a TLS server or client presents.
         /// </summary>
@@ -881,6 +936,65 @@ namespace cloud.charging.open.PKI.Issuance
                          );
 
             return true;
+
+        }
+
+        #endregion
+
+        #region TryCrossSign(Id, IssuerId, IssuerKeyPassword, ValidDays, CreatedBy, out Certificate, out Error, out NotSaved)
+
+        /// <summary>
+        /// A cross certificate of a CA of this store: its subject and its key,
+        /// signed by another CA - so that what the CA signed has a chain to
+        /// that one's root as well, as Let's Encrypt's ISRG Root X1 was
+        /// cross-signed by IdenTrust. The new certificate has no key of its
+        /// own here: what is signed is signed by the CA itself.
+        /// </summary>
+        /// <param name="Id">The CA cross-signed.</param>
+        /// <param name="IssuerId">The CA that signs it.</param>
+        /// <param name="IssuerKeyPassword">The password of the signing CA's key, where it has one.</param>
+        /// <param name="ValidDays">For how many days from now it holds; no longer than the signing CA.</param>
+        /// <param name="CreatedBy">Who asked for it.</param>
+        public Boolean TryCrossSign(String                                        Id,
+                                    String                                        IssuerId,
+                                    String?                                       IssuerKeyPassword,
+                                    Int32                                         ValidDays,
+                                    String?                                       CreatedBy,
+                                    [NotNullWhen(true)]  out IssuedCertificate?   Certificate,
+                                    [NotNullWhen(false)] out String?              Error,
+                                    out Boolean                                   NotSaved)
+        {
+
+            Certificate  = null;
+            NotSaved     = false;
+
+            var ca = Get(Id);
+
+            if (ca is null || !ca.Profile.IsCA())
+            {
+                Error = $"There is no CA '{Id}' in this PKI to cross-sign.";
+                return false;
+            }
+
+            if (Normalized(IssuerId) == ca.Id || Chain(IssuerId).Any(above => above.Id == ca.Id))
+            {
+                Error = $"A CA is cross-signed by another CA, not by itself or one below it.";
+                return false;
+            }
+
+            using var x509 = Load(ca.Id);
+
+            if (x509 is null)
+            {
+                Error = $"The certificate of the CA '{ca.CommonName}' is not in this PKI.";
+                return false;
+            }
+
+            var constraints = x509.Extensions.OfType<X509BasicConstraintsExtension>().FirstOrDefault();
+
+            return TrySign(IssuerId, IssuerKeyPassword, CertificateProfile.SubCA, x509.SubjectName, ca.CommonName, x509.PublicKey, null, null,
+                           ValidDays, [], constraints?.HasPathLengthConstraint == true ? constraints.PathLengthConstraint : null, true, CreatedBy, ca.V2G,
+                           out Certificate, out Error, out NotSaved);
 
         }
 

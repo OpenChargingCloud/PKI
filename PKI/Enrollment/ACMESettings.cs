@@ -126,6 +126,7 @@ namespace cloud.charging.open.PKI.Enrollment
     ///   "allowedNames": [ "lab.example.org", "10.0.0.0/8" ],
     ///   "challenges": [ "http-01", "dns-01" ],
     ///   "http01Port": 80,
+    ///   "http01HTTPSPort": 443,
     ///   "termsOfService": "https://pki.example.org/terms"
     /// }
     /// </code>
@@ -153,13 +154,15 @@ namespace cloud.charging.open.PKI.Enrollment
     /// <param name="Challenges">The kinds of challenge offered: "http-01" and "dns-01".</param>
     /// <param name="HTTP01Port">The port http-01 asks at; 80 as RFC 8555 has it, another only on a bench.</param>
     /// <param name="TermsOfService">Where the terms of service are, which a new account then agrees to; none by default.</param>
+    /// <param name="HTTP01HTTPSPort">The port of HTTPS a redirect of http-01 may lead to; 443 as Let's Encrypt has it, another only on a bench.</param>
     public sealed record ACMESettings(ACMEProfile?                              Default,
                                       IReadOnlyDictionary<String, ACMEProfile>  Profiles,
                                       Boolean                                   ExternalAccountRequired,
                                       IReadOnlyList<String>                     AllowedNames,
                                       IReadOnlyList<String>                     Challenges,
                                       UInt16                                    HTTP01Port      = 80,
-                                      String?                                   TermsOfService  = null)
+                                      String?                                   TermsOfService  = null,
+                                      UInt16                                    HTTP01HTTPSPort = 443)
     {
 
         #region Data
@@ -340,6 +343,7 @@ namespace cloud.charging.open.PKI.Enrollment
             json.Add(new JProperty("allowedNames",             new JArray(AllowedNames)));
             json.Add(new JProperty("challenges",               new JArray(Challenges)));
             json.Add(new JProperty("http01Port",               HTTP01Port));
+            json.Add(new JProperty("http01HTTPSPort",          HTTP01HTTPSPort));
             json.Add(new JProperty("termsOfService",           TermsOfService));
 
             return json;
@@ -370,7 +374,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             if (JSON is not JObject json)
             {
-                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"termsOfService\" }.";
+                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"termsOfService\" }.";
                 return false;
             }
 
@@ -502,6 +506,15 @@ namespace cloud.charging.open.PKI.Enrollment
                 return false;
             }
 
+            var httpsPortToken = json["http01HTTPSPort"];
+            var httpsPort      = httpsPortToken is null || httpsPortToken.Type == JTokenType.Null ? 443 : httpsPortToken.Type == JTokenType.Integer ? httpsPortToken.Value<Int32>() : -1;
+
+            if (httpsPort < 1 || httpsPort > 65535)
+            {
+                Error = "\"http01HTTPSPort\" of \"acme\" is a TCP port, 443 unless on a bench.";
+                return false;
+            }
+
             #endregion
 
             #region The terms of service
@@ -523,7 +536,8 @@ namespace cloud.charging.open.PKI.Enrollment
                                         allowed,
                                         challenges,
                                         (UInt16) port,
-                                        terms?.Type == JTokenType.String ? terms.Value<String>() : null);
+                                        terms?.Type == JTokenType.String ? terms.Value<String>() : null,
+                                        (UInt16) httpsPort);
 
             return true;
 

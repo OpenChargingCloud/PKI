@@ -56,7 +56,8 @@ namespace cloud.charging.open.PKI
     /// | <c>POST /acme/new-account</c>, <c>/acme/acct/{id}</c>, <c>/acme/acct/{id}/orders</c>, <c>/acme/key-change</c> | an account: opened - with an external account binding where the PKI asks for one - found, changed, deactivated, its orders, a new key for it |
     /// | <c>POST /acme/new-order</c>, <c>/acme/order/{id}</c>, <c>/acme/finalize/{id}</c> | an order for names - "dns", wildcards among them, and "ip" of RFC 8738 - and its CSR signed once every name is proven |
     /// | <c>POST /acme/authz/{id}</c>, <c>/acme/chall/{id}</c> | what proves a name: http-01 and dns-01 |
-    /// | <c>POST /acme/cert/{id}</c> | the certificate, with the sub-CAs above it, as application/pem-certificate-chain |
+    /// | <c>POST /acme/cert/{id}</c> | the certificate, with the sub-CAs above it, as application/pem-certificate-chain - and a Link rel="alternate" to each other chain |
+    /// | <c>POST /acme/cert/{id}/alternate/{n}</c> | the n-th other chain of it, through a cross certificate of its issuer (RFC 8555, section 7.4.2) |
     /// | <c>POST /acme/revoke-cert</c> | a certificate revoked - by its account, by an account that proved its names, or with its own key |
     /// | <c>GET /acme/renewal-info/{id}</c> | when a certificate should be renewed, RFC 9773 |
     /// | <c>GET, PUT v1/pki/acme</c> | what ACME signs, for which names and for whom |
@@ -173,6 +174,9 @@ namespace cloud.charging.open.PKI
             ACMEPost(acme, "chall/{id}",        ACMEKey.Account,   (request, jws) => ACMEChallenge    (request, jws, IdOfACME(request)));
             ACMEPost(acme, "finalize/{id}",     ACMEKey.Account,   (request, jws) => ACMEFinalize     (request, jws, IdOfACME(request)));
             ACMEPost(acme, "cert/{id}",         ACMEKey.Account,   (request, jws) => ACMECertificate  (request, jws, IdOfACME(request)));
+            ACMEPost(acme, "cert/{id}/alternate/{n}",
+                                                ACMEKey.Account,   (request, jws) => ACMECertificate  (request, jws, IdOfACME(request),
+                                                                                                       request.ParsedURLParameters.Length > 1 ? request.ParsedURLParameters[1] : ""));
             ACMEPost(acme, "revoke-cert",       ACMEKey.Either,    (request, jws) => ACMERevoke       (request, jws));
 
         }
@@ -897,7 +901,7 @@ namespace cloud.charging.open.PKI
                 throw new ACMEProblem(400, "rejectedIdentifier", $"An order names {MaxACMEIdentifiers} identifiers at most.");
 
             var identifiers = new List<ACMEIdentifier>();
-            var problems    = new List<ACMEProblem>();
+            var problems    = new List<(ACMEProblem Problem, String Type, String Value)>();
 
             foreach (var entry in identifiersJSON)
             {
@@ -916,17 +920,26 @@ namespace cloud.charging.open.PKI
                 }
                 catch (ACMEProblem problem)
                 {
-                    problems.Add(problem);
+                    problems.Add((problem, identifierJSON.Value<String>("type")!, identifierJSON.Value<String>("value")!));
                 }
 
             }
 
             if (problems.Count == 1)
-                throw problems[0];
+                throw problems[0].Problem;
 
+            // Of several identifiers refused, a subproblem each, which names
+            // it as the order did: what a client needs to order again without
+            // them (RFC 8555, section 6.7.1).
             if (problems.Count > 1)
-                throw new ACMEProblem(400, problems.All(problem => problem.Type == problems[0].Type) ? problems[0].Type : "rejectedIdentifier",
-                                      String.Join(" ", problems.Select(problem => problem.Message)));
+                throw new ACMEProblem(400, problems.All(problem => problem.Problem.Type == problems[0].Problem.Type) ? problems[0].Problem.Type : "rejectedIdentifier",
+                                      $"{problems.Count} of the identifiers are refused: {String.Join(" ", problems.Select(problem => problem.Problem.Message))}") {
+                          More = new JObject(new JProperty("subproblems", new JArray(problems.Select(problem => new JObject(
+                                                                                      new JProperty("type",        $"urn:ietf:params:acme:error:{problem.Problem.Type}"),
+                                                                                      new JProperty("detail",      problem.Problem.Message),
+                                                                                      new JProperty("identifier",  new JObject(new JProperty("type",  problem.Type),
+                                                                                                                               new JProperty("value", problem.Value))))))))
+                      };
 
             #endregion
 
@@ -1218,8 +1231,9 @@ namespace cloud.charging.open.PKI
 
                 var keyAuthorization = $"{challenge.Token}.{JWS.Account!.Thumbprint}";
                 var port             = PKI.ACME.HTTP01Port;
+                var httpsPort        = PKI.ACME.HTTP01HTTPSPort;
 
-                _ = Task.Run(() => ValidateACMEChallenge(challenge, keyAuthorization, port));
+                _ = Task.Run(() => ValidateACMEChallenge(challenge, keyAuthorization, port, httpsPort));
 
             }
 
@@ -1234,7 +1248,8 @@ namespace cloud.charging.open.PKI
         /// </summary>
         private async Task ValidateACMEChallenge(ACMEChallenge  Challenge,
                                                  String         KeyAuthorization,
-                                                 UInt16         HTTP01Port)
+                                                 UInt16         HTTP01Port,
+                                                 UInt16         HTTPSPort)
         {
 
             ACMEProblem? problem;
@@ -1245,7 +1260,8 @@ namespace cloud.charging.open.PKI
                                                                 Challenge.Authorization.Identifier,
                                                                 Challenge.Token,
                                                                 KeyAuthorization,
-                                                                HTTP01Port);
+                                                                HTTP01Port,
+                                                                HTTPSPort);
             }
             catch (Exception e)
             {
@@ -1420,11 +1436,15 @@ namespace cloud.charging.open.PKI
         /// <summary>
         /// POST /acme/cert/{id}: the certificate, and the sub-CAs above it - not
         /// the root, which a client knows already or is not to learn here (RFC
-        /// 8555, section 7.4.2).
+        /// 8555, section 7.4.2) - with a Link rel="alternate" to each other
+        /// chain, through a cross certificate of its issuer; and
+        /// /acme/cert/{id}/alternate/{n}, the n-th of these, which links up
+        /// to the default as an alternate of its own.
         /// </summary>
         private HTTPResponse ACMECertificate(HTTPRequest  Request,
                                              ACMERequest  JWS,
-                                             String       Id)
+                                             String       Id,
+                                             String?      Alternate = null)
         {
 
             var id      = PKIStore.Normalized(Id);
@@ -1434,14 +1454,35 @@ namespace cloud.charging.open.PKI
             if (issued.AccountId != JWS.Account!.Id)
                 throw new ACMEProblem(403, "unauthorized", "The certificate is another account's.");
 
-            var pem     = PKI.Store.ChainPEM(id)
-                              ?? throw new ACMEProblem(404, "malformed", $"The certificate '{Id}' is not in this PKI any more.");
+            var pem         = PKI.Store.ChainPEM(id)
+                                  ?? throw new ACMEProblem(404, "malformed", $"The certificate '{Id}' is not in this PKI any more.");
 
-            return WithACMEHeaders(new HTTPResponse.Builder(Request) {
-                                       HTTPStatusCode  = HTTPStatusCode.OK,
-                                       ContentType     = PEMChainContentType,
-                                       Content         = Encoding.ASCII.GetBytes(pem)
-                                   }, Request).AsImmutable;
+            var alternates  = PKI.Store.AlternateChainsPEM(id);
+            var links       = new List<String>();
+
+            if (Alternate is not null)
+            {
+
+                if (!Int32.TryParse(Alternate, out var n) || n < 1 || n > alternates.Count)
+                    throw new ACMEProblem(404, "malformed", $"The certificate '{Id}' has no other chain '{Alternate}'.");
+
+                pem = alternates[n - 1];
+
+                links.Add($"<{JWS.Base}/cert/{id}>;rel=\"alternate\"");
+                links.AddRange(Enumerable.Range(1, alternates.Count).Where(other => other != n).Select(other => $"<{JWS.Base}/cert/{id}/alternate/{other}>;rel=\"alternate\""));
+
+            }
+
+            else
+                links.AddRange(Enumerable.Range(1, alternates.Count).Select(other => $"<{JWS.Base}/cert/{id}/alternate/{other}>;rel=\"alternate\""));
+
+            var response    = new HTTPResponse.Builder(Request) {
+                                  HTTPStatusCode  = HTTPStatusCode.OK,
+                                  ContentType     = PEMChainContentType,
+                                  Content         = Encoding.ASCII.GetBytes(pem)
+                              };
+
+            return WithACMEHeaders(response, Request, links.Count > 0 ? String.Join(", ", links) : null).AsImmutable;
 
         }
 

@@ -1149,6 +1149,48 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region SeveralIdentifiersRefusedAreSaidOneByOne()
+
+        /// <summary>
+        /// An order of several identifiers refused is answered with a
+        /// subproblem of each, which names it as the order did - what a client
+        /// needs to order again without them (RFC 8555, section 6.7.1; T-S7 of
+        /// the PKIConformanceTests) - and with no "identifier" at its top.
+        /// </summary>
+        [Test]
+        public async Task SeveralIdentifiersRefusedAreSaidOneByOne()
+        {
+
+            await Started();
+
+            using var http      = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
+            var       key       = ACMEAccountKey.Generate();
+            using var client    = NewClient(key);
+
+            await client.CreateAccountAsync();
+
+            var newOrder        = pki!.ACMEDirectoryAt().Replace("/directory", "/new-order");
+            var order           = new JObject(new JProperty("identifiers", new JArray(
+                                                  new JObject(new JProperty("type", "dns"), new JProperty("value", "example..org")),
+                                                  new JObject(new JProperty("type", "dns"), new JProperty("value", "localhost")),
+                                                  new JObject(new JProperty("type", "dns"), new JProperty("value", "-example.org")))));
+
+            var (status, problem, _) = await PostJWS(http, newOrder, order, key, KeyId: client.AccountURL!.ToString());
+
+            var subproblems     = problem?["subproblems"] as JArray;
+
+            Assert.That(status,                     Is.EqualTo(HttpStatusCode.BadRequest),  problem?.ToString());
+            Assert.That(problem!.ContainsKey("identifier"), Is.False,                       "no identifier at the top");
+            Assert.That(subproblems,                Is.Not.Null,                            problem.ToString());
+            Assert.That(subproblems!.Select(subproblem => subproblem["identifier"]?.Value<String>("value")),
+                        Is.EqualTo(new[] { "example..org", "-example.org" }),               problem.ToString());
+            Assert.That(subproblems.Select(subproblem => subproblem.Value<String>("type")),
+                        Has.All.StartWith("urn:ietf:params:acme:error:"),                   problem.ToString());
+
+        }
+
+        #endregion
+
     }
 
 }
