@@ -18,9 +18,13 @@
 #region Usings
 
 using System.Buffers.Text;
+using System.Formats.Asn1;
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
 using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
 using System.Text;
 
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
@@ -33,7 +37,8 @@ namespace cloud.charging.open.PKI.Enrollment
     /// <summary>
     /// What looks at a challenge of ACME (RFC 8555, section 8): http-01 by a
     /// GET of the key authorization from the name, dns-01 by its digest in a
-    /// TXT record below it.
+    /// TXT record below it, tls-alpn-01 (RFC 8737) by its digest in the
+    /// certificate the name shows to a TLS handshake of "acme-tls/1".
     /// </summary>
     /// <remarks>
     /// The answer is never shown to whoever asked, but for whether it was
@@ -56,6 +61,18 @@ namespace cloud.charging.open.PKI.Enrollment
         /// section 10.2: "limit the number of redirects").
         /// </summary>
         public const Int32 MaxHTTP01Redirects = 10;
+
+        /// <summary>
+        /// The protocol of ALPN of tls-alpn-01 (RFC 8737, section 6.2).
+        /// </summary>
+        public static readonly SslApplicationProtocol ACMETLS1 = new ("acme-tls/1");
+
+        /// <summary>
+        /// id-pe-acmeIdentifier (RFC 8737, section 6.1).
+        /// </summary>
+        public const String ACMEIdentifierOID = "1.3.6.1.5.5.7.1.31";
+
+        private readonly DNSClient  dnsClient;
 
         private readonly HttpClient httpClient;
 
@@ -83,6 +100,8 @@ namespace cloud.charging.open.PKI.Enrollment
         /// </summary>
         public ACMEValidator(DNSClient DNSClient)
         {
+
+            dnsClient = DNSClient;
 
             // Redirects are followed here, one by one, as Let's Encrypt
             // follows them: to HTTP on the port of http-01 and to HTTPS on 443
@@ -183,12 +202,13 @@ namespace cloud.charging.open.PKI.Enrollment
         /// Look at a challenge: null where it was answered as it should be, and
         /// the problem otherwise.
         /// </summary>
-        /// <param name="Type">"http-01" or "dns-01".</param>
+        /// <param name="Type">"http-01", "dns-01" or "tls-alpn-01".</param>
         /// <param name="Identifier">The name to prove.</param>
         /// <param name="Token">The token of the challenge.</param>
         /// <param name="KeyAuthorization">The token and the thumbprint of the account's key.</param>
         /// <param name="HTTP01Port">Where http-01 asks: port 80 but on a bench.</param>
         /// <param name="HTTPSPort">The port of HTTPS a redirect of http-01 may lead to: 443 but on a bench.</param>
+        /// <param name="TLSALPN01Port">Where tls-alpn-01 asks: port 443 but on a bench.</param>
         /// <param name="CancellationToken">To give up.</param>
         public async Task<ACMEProblem?> ValidateAsync(String             Type,
                                                       ACMEIdentifier     Identifier,
@@ -196,6 +216,7 @@ namespace cloud.charging.open.PKI.Enrollment
                                                       String             KeyAuthorization,
                                                       UInt16             HTTP01Port,
                                                       UInt16             HTTPSPort          = 443,
+                                                      UInt16             TLSALPN01Port      = 443,
                                                       CancellationToken  CancellationToken  = default)
         {
 
@@ -205,9 +226,10 @@ namespace cloud.charging.open.PKI.Enrollment
             try
             {
                 return Type switch {
-                           "http-01" => await HTTP01(Identifier, Token, KeyAuthorization, HTTP01Port, HTTPSPort, timeout.Token),
-                           "dns-01"  => await DNS01 (Identifier, KeyAuthorization, timeout.Token),
-                           _         => new ACMEProblem(400, "malformed", $"'{Type}' is no challenge this PKI looks at.")
+                           "http-01"      => await HTTP01   (Identifier, Token, KeyAuthorization, HTTP01Port, HTTPSPort, timeout.Token),
+                           "dns-01"       => await DNS01    (Identifier, KeyAuthorization, timeout.Token),
+                           "tls-alpn-01"  => await TLSALPN01(Identifier, KeyAuthorization, TLSALPN01Port, timeout.Token),
+                           _              => new ACMEProblem(400, "malformed", $"'{Type}' is no challenge this PKI looks at.")
                        };
             }
             catch (OperationCanceledException) when (!CancellationToken.IsCancellationRequested)
@@ -377,6 +399,158 @@ namespace cloud.charging.open.PKI.Enrollment
             return records.Any(record => record.Trim() == expected)
                        ? null
                        : new ACMEProblem(403, "incorrectResponse", $"dns-01: no TXT record of '{name}' is the digest of the key authorization of the challenge.");
+
+        }
+
+        #endregion
+
+
+        #region (private) TLSALPN01(Identifier, KeyAuthorization, Port, CancellationToken)
+
+        /// <summary>
+        /// tls-alpn-01, RFC 8737, section 3: a TLS handshake with the name, on
+        /// port 443, of ALPN "acme-tls/1" alone and SNI of the name - of an
+        /// address, its reverse name (RFC 8738, section 6). The certificate
+        /// shown has the name as its only subjectAltName, a dNSName - of an
+        /// address its iPAddress - and a critical acmeIdentifier of the SHA-256
+        /// digest of the key authorization. Its chain is not looked at: it is
+        /// self-signed by design.
+        /// </summary>
+        private async Task<ACMEProblem?> TLSALPN01(ACMEIdentifier     Identifier,
+                                                  String             KeyAuthorization,
+                                                  UInt16             Port,
+                                                  CancellationToken  CancellationToken)
+        {
+
+            var address     = Identifier.Type == "ip" && IPAddress.TryParse(Identifier.Value, out var ip) ? ip : null;
+            var host        = address?.ToString() ?? Identifier.Proven;
+            var serverName  = address is null ? Identifier.Proven : ReverseNameOf(address);
+
+            Stream stream;
+
+            try
+            {
+                stream = await ConnectAsync(dnsClient, new DnsEndPoint(host, Port), CancellationToken);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                return new ACMEProblem(400, "connection", $"tls-alpn-01: port {Port} of '{host}' could not be reached: {e.Message}");
+            }
+
+            X509Certificate2? shown = null;
+
+            await using var tls = new SslStream(stream, leaveInnerStreamOpen: false, (_, certificate, _, _) => {
+                                      if (certificate is not null)
+                                          shown = X509CertificateLoader.LoadCertificate(certificate.GetRawCertData());
+                                      return true;
+                                  });
+
+            try
+            {
+                await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions {
+                                                        TargetHost                      = serverName,
+                                                        ApplicationProtocols            = [ ACMETLS1 ],
+                                                        EnabledSslProtocols             = SslProtocols.Tls12 | SslProtocols.Tls13,
+                                                        CertificateRevocationCheckMode  = X509RevocationMode.NoCheck
+                                                    },
+                                                    CancellationToken);
+            }
+            catch (Exception e) when (e is AuthenticationException or IOException)
+            {
+                return new ACMEProblem(400, "tls", $"tls-alpn-01: the TLS handshake with port {Port} of '{host}' failed: {e.Message}");
+            }
+
+            using var certificate = shown;
+
+            if (tls.NegotiatedApplicationProtocol != ACMETLS1)
+                return new ACMEProblem(403, "unauthorized", $"tls-alpn-01: port {Port} of '{host}' did not take the protocol \"acme-tls/1\".");
+
+            if (certificate is null)
+                return new ACMEProblem(400, "tls", $"tls-alpn-01: port {Port} of '{host}' showed no certificate.");
+
+            var names       = SubjectAltNamesOf(certificate);
+            var expected    = address is null ? $"dns:{Identifier.Proven.ToLowerInvariant()}" : $"ip:{address}";
+
+            if (names.Count != 1 || names[0] != expected)
+                return new ACMEProblem(403, "incorrectResponse", $"tls-alpn-01: the certificate of port {Port} of '{host}' is not of '{Identifier.Proven}' alone: {(names.Count == 0 ? "no subjectAltName" : String.Join(", ", names))}.");
+
+            var extension   = certificate.Extensions[ACMEIdentifierOID];
+            var digest      = new AsnWriter(AsnEncodingRules.DER);
+            digest.WriteOctetString(SHA256.HashData(Encoding.UTF8.GetBytes(KeyAuthorization)));
+
+            if (extension is null)
+                return new ACMEProblem(403, "incorrectResponse", $"tls-alpn-01: the certificate of port {Port} of '{host}' has no acmeIdentifier.");
+
+            if (!extension.Critical)
+                return new ACMEProblem(403, "incorrectResponse", $"tls-alpn-01: the acmeIdentifier of the certificate of port {Port} of '{host}' is not critical.");
+
+            return extension.RawData.AsSpan().SequenceEqual(digest.Encode())
+                       ? null
+                       : new ACMEProblem(403, "incorrectResponse", $"tls-alpn-01: the acmeIdentifier of the certificate of port {Port} of '{host}' is not the digest of the key authorization of the challenge.");
+
+        }
+
+        /// <summary>
+        /// The reverse name of an address: "1.0.0.127.in-addr.arpa", or the
+        /// nibbles of an IPv6 address below "ip6.arpa" (RFC 8738, section 6).
+        /// </summary>
+        public static String ReverseNameOf(IPAddress Address)
+        {
+
+            if (Address.IsIPv4MappedToIPv6)
+                Address = Address.MapToIPv4();
+
+            var bytes = Address.GetAddressBytes();
+
+            return Address.AddressFamily == AddressFamily.InterNetwork
+                       ? String.Join(".", bytes.Reverse()) + ".in-addr.arpa"
+                       : String.Join(".", bytes.Reverse().SelectMany(b => new[] { b & 0x0F, b >> 4 }).Select(nibble => nibble.ToString("x"))) + ".ip6.arpa";
+
+        }
+
+        /// <summary>
+        /// The names of the subjectAltName of a certificate, as "dns:..." in
+        /// lower case, "ip:..." or "other:..." - every one, so that one too many
+        /// is seen.
+        /// </summary>
+        private static IReadOnlyList<String> SubjectAltNamesOf(X509Certificate2 Certificate)
+        {
+
+            var extension = Certificate.Extensions["2.5.29.17"];
+
+            if (extension is null)
+                return [];
+
+            var names = new List<String>();
+
+            try
+            {
+
+                var sequence = new AsnReader(extension.RawData, AsnEncodingRules.DER).ReadSequence();
+
+                while (sequence.HasData)
+                {
+
+                    var tag = sequence.PeekTag();
+
+                    if      (tag == new Asn1Tag(TagClass.ContextSpecific, 2))
+                        names.Add("dns:" + sequence.ReadCharacterString(UniversalTagNumber.IA5String, tag).ToLowerInvariant());
+
+                    else if (tag == new Asn1Tag(TagClass.ContextSpecific, 7))
+                        names.Add("ip:"  + new IPAddress(sequence.ReadOctetString(tag)));
+
+                    else
+                        names.Add("other:" + Convert.ToHexString(sequence.ReadEncodedValue().Span));
+
+                }
+
+            }
+            catch (Exception e) when (e is AsnContentException or ArgumentException)
+            {
+                names.Add("unreadable: " + e.Message);
+            }
+
+            return names;
 
         }
 

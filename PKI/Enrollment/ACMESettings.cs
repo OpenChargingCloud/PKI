@@ -124,9 +124,10 @@ namespace cloud.charging.open.PKI.Enrollment
     ///   "profiles": { "shortlived": { "issuer": "...", "validDays": 7, "description": "A week." } },
     ///   "externalAccountRequired": true,
     ///   "allowedNames": [ "lab.example.org", "10.0.0.0/8" ],
-    ///   "challenges": [ "http-01", "dns-01" ],
+    ///   "challenges": [ "http-01", "dns-01", "tls-alpn-01" ],
     ///   "http01Port": 80,
     ///   "http01HTTPSPort": 443,
+    ///   "tlsAlpn01Port": 443,
     ///   "termsOfService": "https://pki.example.org/terms"
     /// }
     /// </code>
@@ -151,10 +152,11 @@ namespace cloud.charging.open.PKI.Enrollment
     /// <param name="Profiles">What an order with a profile is signed as, by the profile's name.</param>
     /// <param name="ExternalAccountRequired">Whether an account is opened only with a key the PKI made for it.</param>
     /// <param name="AllowedNames">The domains and networks ACME signs for; empty for every one.</param>
-    /// <param name="Challenges">The kinds of challenge offered: "http-01" and "dns-01".</param>
+    /// <param name="Challenges">The kinds of challenge offered: "http-01" and "dns-01" by default, "tls-alpn-01" (RFC 8737) where named.</param>
     /// <param name="HTTP01Port">The port http-01 asks at; 80 as RFC 8555 has it, another only on a bench.</param>
     /// <param name="TermsOfService">Where the terms of service are, which a new account then agrees to; none by default.</param>
     /// <param name="HTTP01HTTPSPort">The port of HTTPS a redirect of http-01 may lead to; 443 as Let's Encrypt has it, another only on a bench.</param>
+    /// <param name="TLSALPN01Port">The port tls-alpn-01 asks at; 443 as RFC 8737 has it, another only on a bench.</param>
     public sealed record ACMESettings(ACMEProfile?                              Default,
                                       IReadOnlyDictionary<String, ACMEProfile>  Profiles,
                                       Boolean                                   ExternalAccountRequired,
@@ -162,7 +164,8 @@ namespace cloud.charging.open.PKI.Enrollment
                                       IReadOnlyList<String>                     Challenges,
                                       UInt16                                    HTTP01Port      = 80,
                                       String?                                   TermsOfService  = null,
-                                      UInt16                                    HTTP01HTTPSPort = 443)
+                                      UInt16                                    HTTP01HTTPSPort = 443,
+                                      UInt16                                    TLSALPN01Port   = 443)
     {
 
         #region Data
@@ -176,14 +179,21 @@ namespace cloud.charging.open.PKI.Enrollment
         /// <summary>
         /// The kinds of challenge the PKI can check.
         /// </summary>
-        public static readonly IReadOnlyList<String> KnownChallenges = [ "http-01", "dns-01" ];
+        public static readonly IReadOnlyList<String> KnownChallenges   = [ "http-01", "dns-01", "tls-alpn-01" ];
+
+        /// <summary>
+        /// The kinds of challenge offered where "challenges" names none:
+        /// tls-alpn-01 is asked for, as it needs port 443 of the name for a
+        /// TLS server of the ACME client's.
+        /// </summary>
+        public static readonly IReadOnlyList<String> DefaultChallenges = [ "http-01", "dns-01" ];
 
         private static readonly Regex ProfileName = new ("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", RegexOptions.Compiled);
 
         /// <summary>
         /// ACME signing nothing.
         /// </summary>
-        public static readonly ACMESettings None = new (null, new Dictionary<String, ACMEProfile>(), false, [], KnownChallenges);
+        public static readonly ACMESettings None = new (null, new Dictionary<String, ACMEProfile>(), false, [], DefaultChallenges);
 
         #endregion
 
@@ -344,6 +354,7 @@ namespace cloud.charging.open.PKI.Enrollment
             json.Add(new JProperty("challenges",               new JArray(Challenges)));
             json.Add(new JProperty("http01Port",               HTTP01Port));
             json.Add(new JProperty("http01HTTPSPort",          HTTP01HTTPSPort));
+            json.Add(new JProperty("tlsAlpn01Port",            TLSALPN01Port));
             json.Add(new JProperty("termsOfService",           TermsOfService));
 
             return json;
@@ -374,7 +385,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             if (JSON is not JObject json)
             {
-                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"termsOfService\" }.";
+                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"tlsAlpn01Port\", \"termsOfService\" }.";
                 return false;
             }
 
@@ -470,7 +481,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             #region How names are proven
 
-            var challenges = new List<String>(KnownChallenges);
+            var challenges = new List<String>(DefaultChallenges);
 
             if (json["challenges"] is JToken challengesToken && challengesToken.Type != JTokenType.Null)
             {
@@ -515,6 +526,15 @@ namespace cloud.charging.open.PKI.Enrollment
                 return false;
             }
 
+            var alpnPortToken = json["tlsAlpn01Port"];
+            var alpnPort      = alpnPortToken is null || alpnPortToken.Type == JTokenType.Null ? 443 : alpnPortToken.Type == JTokenType.Integer ? alpnPortToken.Value<Int32>() : -1;
+
+            if (alpnPort < 1 || alpnPort > 65535)
+            {
+                Error = "\"tlsAlpn01Port\" of \"acme\" is a TCP port, 443 unless on a bench.";
+                return false;
+            }
+
             #endregion
 
             #region The terms of service
@@ -537,7 +557,8 @@ namespace cloud.charging.open.PKI.Enrollment
                                         challenges,
                                         (UInt16) port,
                                         terms?.Type == JTokenType.String ? terms.Value<String>() : null,
-                                        (UInt16) httpsPort);
+                                        (UInt16) httpsPort,
+                                        (UInt16) alpnPort);
 
             return true;
 

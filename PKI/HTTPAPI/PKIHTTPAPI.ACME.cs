@@ -55,7 +55,7 @@ namespace cloud.charging.open.PKI
     /// | <c>HEAD, GET /acme/new-nonce</c> | a nonce for the next request |
     /// | <c>POST /acme/new-account</c>, <c>/acme/acct/{id}</c>, <c>/acme/acct/{id}/orders</c>, <c>/acme/key-change</c> | an account: opened - with an external account binding where the PKI asks for one - found, changed, deactivated, its orders, a new key for it |
     /// | <c>POST /acme/new-order</c>, <c>/acme/order/{id}</c>, <c>/acme/finalize/{id}</c> | an order for names - "dns", wildcards among them, and "ip" of RFC 8738 - and its CSR signed once every name is proven |
-    /// | <c>POST /acme/authz/{id}</c>, <c>/acme/chall/{id}</c> | what proves a name: http-01 and dns-01 |
+    /// | <c>POST /acme/authz/{id}</c>, <c>/acme/chall/{id}</c> | what proves a name: http-01 and dns-01, and tls-alpn-01 where asked for |
     /// | <c>POST /acme/cert/{id}</c> | the certificate, with the sub-CAs above it, as application/pem-certificate-chain - and a Link rel="alternate" to each other chain |
     /// | <c>POST /acme/cert/{id}/alternate/{n}</c> | the n-th other chain of it, through a cross certificate of its issuer (RFC 8555, section 7.4.2) |
     /// | <c>POST /acme/revoke-cert</c> | a certificate revoked - by its account, by an account that proved its names, or with its own key |
@@ -78,9 +78,12 @@ namespace cloud.charging.open.PKI
     /// key authorization at "/.well-known/acme-challenge/{token}" on port 80
     /// of the name - following redirects, as Let's Encrypt does - and dns-01
     /// looks for its digest in the TXT records of "_acme-challenge" below the
-    /// name, through the name servers of the node. A wildcard is proven by
-    /// dns-01 only, an address by http-01 only. A name once proven stays
-    /// proven for its account for 30 days.
+    /// name, through the name servers of the node. Where the settings name
+    /// it, tls-alpn-01 (RFC 8737) shakes hands with port 443 of the name by
+    /// ALPN "acme-tls/1" and looks for the digest in the certificate shown. A
+    /// wildcard is proven by dns-01 only, an address by http-01 or
+    /// tls-alpn-01 (RFC 8738). A name once proven stays proven for its
+    /// account for 30 days.
     /// </para>
     /// <para>
     /// What is signed is a certificate of the profile the order asked for -
@@ -1003,6 +1006,11 @@ namespace cloud.charging.open.PKI
                 if (settings.Challenges.Contains("dns-01") && identifier.Type == "dns")
                     authorization.Challenges.Add(new ACMEChallenge(ACMEState.NewId(), authorization, "dns-01", NewToken()));
 
+                // tls-alpn-01 MUST NOT prove a wildcard (RFC 8737, section 3);
+                // an address it does, by its reverse name (RFC 8738, section 6).
+                if (settings.Challenges.Contains("tls-alpn-01") && !identifier.IsWildcard)
+                    authorization.Challenges.Add(new ACMEChallenge(ACMEState.NewId(), authorization, "tls-alpn-01", NewToken()));
+
                 order.Authorizations.Add(authorization);
 
             }
@@ -1232,8 +1240,9 @@ namespace cloud.charging.open.PKI
                 var keyAuthorization = $"{challenge.Token}.{JWS.Account!.Thumbprint}";
                 var port             = PKI.ACME.HTTP01Port;
                 var httpsPort        = PKI.ACME.HTTP01HTTPSPort;
+                var alpnPort         = PKI.ACME.TLSALPN01Port;
 
-                _ = Task.Run(() => ValidateACMEChallenge(challenge, keyAuthorization, port, httpsPort));
+                _ = Task.Run(() => ValidateACMEChallenge(challenge, keyAuthorization, port, httpsPort, alpnPort));
 
             }
 
@@ -1249,7 +1258,8 @@ namespace cloud.charging.open.PKI
         private async Task ValidateACMEChallenge(ACMEChallenge  Challenge,
                                                  String         KeyAuthorization,
                                                  UInt16         HTTP01Port,
-                                                 UInt16         HTTPSPort)
+                                                 UInt16         HTTPSPort,
+                                                 UInt16         TLSALPN01Port)
         {
 
             ACMEProblem? problem;
@@ -1261,7 +1271,8 @@ namespace cloud.charging.open.PKI
                                                                 Challenge.Token,
                                                                 KeyAuthorization,
                                                                 HTTP01Port,
-                                                                HTTPSPort);
+                                                                HTTPSPort,
+                                                                TLSALPN01Port);
             }
             catch (Exception e)
             {

@@ -316,7 +316,13 @@ namespace cloud.charging.open.PKI.Tests
                 Assert.That(none.Allows("dns", "anything.example"),           Is.True, "no allowed names are every name");
 
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "profile": "subCA" }"""), out _, out _),     Is.False, "ACME makes no CA");
-                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "challenges": [ "tls-alpn-01" ] }"""), out _, out _), Is.False, "tls-alpn-01 is not looked at");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "challenges": [ "tls-alpn-01" ], "tlsAlpn01Port": 8443 }"""), out var alpn, out _), Is.True);
+                Assert.That(alpn!.Challenges,                                                                                                                  Is.EqualTo(new[] { "tls-alpn-01" }));
+                Assert.That(alpn.TLSALPN01Port,                                                                                                                Is.EqualTo(8443));
+                Assert.That(ACMESettings.TryParse(alpn.ToJSON(), out var alpnAgain, out _), Is.True);
+                Assert.That(alpnAgain!.TLSALPN01Port,                                                                                                          Is.EqualTo(8443), "read as written");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "challenges": [ "tls-sni-01" ] }"""), out _, out _),  Is.False, "tls-sni-01 is not looked at");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "tlsAlpn01Port": 0 }"""), out _, out _),              Is.False);
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "allowedNames": [ "10.0.0.0/33" ] }"""), out _, out _), Is.False);
 
             });
@@ -448,6 +454,42 @@ namespace cloud.charging.open.PKI.Tests
 
             var e = await Assert.ThrowsAsync<ACMEException>(() => client.NewOrderAsync([ ACMEIdentifier.From("other.example.org") ], Profile: "longlived"));
             Assert.That(e!.Problem?.ShortType, Is.EqualTo("invalidProfile"));
+
+        }
+
+        #endregion
+
+        #region AnAddressIsProvenByTLSALPN01_WhereAskedFor()
+
+        /// <summary>
+        /// tls-alpn-01 (RFC 8737) where the settings name it: an address
+        /// proven by Hermod's responder, which the PKI shakes hands with by
+        /// "acme-tls/1" and the reverse name of the address (RFC 8738, section
+        /// 6). Without "challenges", it is not offered.
+        /// </summary>
+        [Test]
+        public async Task AnAddressIsProvenByTLSALPN01_WhereAskedFor()
+        {
+
+            Assert.That(ACMESettings.None.Challenges, Is.EqualTo(new[] { "http-01", "dns-01" }), "tls-alpn-01 is asked for");
+
+            var alpnPort = TestPorts.Free().ToUInt16();
+
+            await Started(sub => new JObject(
+                                     new JProperty("issuer",         sub),
+                                     new JProperty("challenges",     new JArray("http-01", "dns-01", "tls-alpn-01")),
+                                     new JProperty("tlsAlpn01Port",  alpnPort)
+                                 ));
+
+            using var client = NewClient();
+            await client.CreateAccountAsync();
+
+            await using var responder = new TLSALPN01ChallengeResponder(new IPEndPoint(System.Net.IPAddress.Loopback, alpnPort));
+
+            var certificate = await client.ObtainCertificateAsync(["127.0.0.1"], [ responder ]);
+
+            Assert.That(certificate.Identifiers.Select(identifier => identifier.Value), Is.EqualTo(new[] { "127.0.0.1" }));
+            Assert.That(responder.Answered,                                             Is.GreaterThan(0), "the PKI asked the responder");
 
         }
 

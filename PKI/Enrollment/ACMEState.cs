@@ -357,7 +357,7 @@ namespace cloud.charging.open.PKI.Enrollment
     }
 
     /// <summary>
-    /// One way of proving a name: "http-01" or "dns-01", with its token.
+    /// One way of proving a name: "http-01", "dns-01" or "tls-alpn-01", with its token.
     /// </summary>
     public sealed class ACMEChallenge
     {
