@@ -45,6 +45,9 @@ using ACMESettings = cloud.charging.open.PKI.Enrollment.ACMESettings;
 using ACMEProfile  = cloud.charging.open.PKI.Enrollment.ACMEProfile;
 using CAA          = org.GraphDefined.Vanaheimr.Hermod.DNS.CAA;
 using PKIIdentifier = cloud.charging.open.PKI.Enrollment.ACMEIdentifier;
+using ACMERateLimit = cloud.charging.open.PKI.Enrollment.ACMERateLimit;
+using ACMEState     = cloud.charging.open.PKI.Enrollment.ACMEState;
+using ACMEAccount   = cloud.charging.open.PKI.Enrollment.ACMEAccount;
 
 #endregion
 
@@ -336,6 +339,15 @@ namespace cloud.charging.open.PKI.Tests
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "caaIdentities": [ "https://pki.example.org" ] }"""), out _, out _), Is.False, "a domain, not a URL");
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "caaIdentities": "pki.example.org" }"""), out _, out _),           Is.False, "a list");
 
+                Assert.That(caa.NewOrdersPerAccount,                                                                                                           Is.Null, "no rate limit by default");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "rateLimits": { "newOrdersPerAccount": { "count": 300, "seconds": 10800 } } }"""), out var limited, out _), Is.True);
+                Assert.That(limited!.NewOrdersPerAccount,                                                                                                      Is.EqualTo(new ACMERateLimit(300, TimeSpan.FromHours(3))));
+                Assert.That(ACMESettings.TryParse(limited.ToJSON(), out var limitedAgain, out _), Is.True);
+                Assert.That(limitedAgain!.NewOrdersPerAccount,                                                                                                 Is.EqualTo(limited.NewOrdersPerAccount), "read as written");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "rateLimits": { "newOrdersPerAccount": { "count": 0, "seconds": 60 } } }"""), out _, out _),  Is.False, "one at least");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "rateLimits": { "newOrdersPerAccount": { "count": 5 } } }"""), out _, out _),                 Is.False, "within how long");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "rateLimits": { "newAccountsPerIP": { "count": 5, "seconds": 60 } } }"""), out _, out _),    Is.False, "no limit the PKI does not know");
+
             });
 
         }
@@ -465,6 +477,92 @@ namespace cloud.charging.open.PKI.Tests
 
             var e = await Assert.ThrowsAsync<ACMEException>(() => client.NewOrderAsync([ ACMEIdentifier.From("other.example.org") ], Profile: "longlived"));
             Assert.That(e!.Problem?.ShortType, Is.EqualTo("invalidProfile"));
+
+        }
+
+        #endregion
+
+        #region NewOrdersAreCountedWithinTheirWindow()
+
+        /// <summary>
+        /// The rate limit of new orders of an account (RFC 8555, section 6.6):
+        /// a sliding window - the next order is taken once the oldest counted
+        /// has left it, and the Retry-After says when that is - and of each
+        /// account alone.
+        /// </summary>
+        [Test]
+        public void NewOrdersAreCountedWithinTheirWindow()
+        {
+
+            var clock   = new Clock(new DateTimeOffset(2026, 12, 10, 12, 0, 0, TimeSpan.Zero));
+            var state   = new ACMEState(Path.Combine(directory, "rate-limits.json"), clock);
+            var limit   = new ACMERateLimit(2, TimeSpan.FromSeconds(60));
+            var first   = Account("first");
+            var second  = Account("second");
+
+            Assert.That(state.TryCountNewOrder(first, limit, out _),               Is.True);
+            clock.Now += TimeSpan.FromSeconds(10);
+            Assert.That(state.TryCountNewOrder(first, limit, out _),               Is.True);
+            Assert.That(state.TryCountNewOrder(first, limit, out var retryAfter),  Is.False, "the third within the minute");
+            Assert.That(retryAfter,                                                Is.EqualTo(TimeSpan.FromSeconds(50)), "until the first leaves the window");
+            Assert.That(state.TryCountNewOrder(second, limit, out _),              Is.True,  "the limit of one account is none of another");
+
+            clock.Now += TimeSpan.FromSeconds(49);
+            Assert.That(state.TryCountNewOrder(first, limit, out retryAfter),      Is.False);
+            Assert.That(retryAfter,                                                Is.EqualTo(TimeSpan.FromSeconds(1)));
+
+            clock.Now += TimeSpan.FromSeconds(1);
+            Assert.That(state.TryCountNewOrder(first, limit, out _),               Is.True,  "the first has left the window");
+            Assert.That(state.TryCountNewOrder(first, limit, out retryAfter),      Is.False, "the second has not");
+            Assert.That(retryAfter,                                                Is.EqualTo(TimeSpan.FromSeconds(10)));
+
+            static ACMEAccount Account(String Id)
+                => new (Id, new JObject(new JProperty("crv", "P-256"), new JProperty("kty", "EC"), new JProperty("x", Id), new JProperty("y", Id)),
+                        [], "valid", DateTimeOffset.UnixEpoch, true, null, null);
+
+        }
+
+        private sealed class Clock(DateTimeOffset Start) : TimeProvider
+        {
+
+            public DateTimeOffset Now { get; set; } = Start;
+
+            public override DateTimeOffset GetUtcNow() => Now;
+
+        }
+
+        #endregion
+
+        #region ANewOrderBeyondTheLimitIsRateLimited_WithARetryAfter()
+
+        /// <summary>
+        /// With "rateLimits", a new order beyond the limit of the account is
+        /// the problem "rateLimited" with a Retry-After, which Hermod's client
+        /// does not wait out - it is longer than it waits - and says.
+        /// </summary>
+        [Test]
+        public async Task ANewOrderBeyondTheLimitIsRateLimited_WithARetryAfter()
+        {
+
+            await Started(sub => new JObject(
+                                     new JProperty("issuer",      sub),
+                                     new JProperty("rateLimits",  new JObject(new JProperty("newOrdersPerAccount", new JObject(new JProperty("count", 2), new JProperty("seconds", 3600)))))
+                                 ));
+
+            using var client = NewClient();
+            await client.CreateAccountAsync();
+
+            await client.NewOrderAsync([ ACMEIdentifier.From("one.example.org") ]);
+            await client.NewOrderAsync([ ACMEIdentifier.From("two.example.org") ]);
+
+            var e = await Assert.ThrowsAsync<ACMEException>(() => client.NewOrderAsync([ ACMEIdentifier.From("three.example.org") ]));
+
+            Assert.That(e!.Problem?.ShortType,  Is.EqualTo("rateLimited"), e.Message);
+            Assert.That(e.RetryAfter,           Is.Not.Null.And.InRange(TimeSpan.FromSeconds(3500), TimeSpan.FromSeconds(3600)));
+
+            using var other = NewClient();
+            await other.CreateAccountAsync();
+            await other.NewOrderAsync([ ACMEIdentifier.From("three.example.org") ]);
 
         }
 

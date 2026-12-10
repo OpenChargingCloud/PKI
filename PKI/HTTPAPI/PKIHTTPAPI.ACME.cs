@@ -994,6 +994,16 @@ namespace cloud.charging.open.PKI
             if (PKI.ACMEState.PendingOrdersOf(account) >= ACMEState.MaxPendingOrders)
                 throw new ACMEProblem(429, "rateLimited", $"An account has {ACMEState.MaxPendingOrders} orders pending at most: finish or forget some first.");
 
+            // RFC 8555, section 6.6: beyond the limit of new orders, the
+            // problem "rateLimited", with when the next may be placed.
+            if (settings.NewOrdersPerAccount is ACMERateLimit limit &&
+                !PKI.ACMEState.TryCountNewOrder(account, limit, out var retryAfter))
+            {
+                throw new ACMEProblem(429, "rateLimited", $"An account places {limit.Count} new orders within {limit.InWords} at most: the next one in {Math.Max(1, (Int64) Math.Ceiling(retryAfter.TotalSeconds))} seconds.") {
+                          RetryAfter = retryAfter
+                      };
+            }
+
             var order = new ACMEOrder(ACMEState.NewId(), account, identifiers, profileName, profile, replaces, now + ACMEState.OrderLifetime) {
                             ReplacesIdentifier = replacesIdentifier
                         };
@@ -2080,6 +2090,11 @@ namespace cloud.charging.open.PKI
 
             if (Problem.Location is not null)
                 builder.Set("Location", Problem.Location);
+
+            // RFC 8555, section 6.6, and RFC 9110, section 10.2.3: seconds,
+            // one at least - a Retry-After of 0 would be asked again at once.
+            if (Problem.RetryAfter is TimeSpan retryAfter)
+                builder.Set("Retry-After", Math.Max(1, (Int64) Math.Ceiling(retryAfter.TotalSeconds)).ToString(System.Globalization.CultureInfo.InvariantCulture));
 
             if (Allow is not null)
                 builder.Set("Allow", Allow);

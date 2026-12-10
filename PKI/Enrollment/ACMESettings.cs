@@ -113,6 +113,58 @@ namespace cloud.charging.open.PKI.Enrollment
 
 
     /// <summary>
+    /// A rate limit of ACME (RFC 8555, section 6.6): so many within a window.
+    /// </summary>
+    /// <param name="Count">How many, one at least.</param>
+    /// <param name="Window">Within how long, a second at least.</param>
+    public sealed record ACMERateLimit(Int32     Count,
+                                       TimeSpan  Window)
+    {
+
+        /// <summary>The window in words: "3600 seconds".</summary>
+        public String InWords
+            => $"{(Int64) Window.TotalSeconds} seconds";
+
+        public JObject ToJSON()
+            => new (new JProperty("count",    Count),
+                    new JProperty("seconds",  (Int64) Window.TotalSeconds));
+
+        /// <summary>
+        /// { "count", "seconds" }, both whole and positive - or why not.
+        /// </summary>
+        public static Boolean TryParse(JToken                                    JSON,
+                                       String                                    Where,
+                                       [NotNullWhen(true)]  out ACMERateLimit?   Limit,
+                                       [NotNullWhen(false)] out String?          Error)
+        {
+
+            Limit = null;
+            Error = $"{Where} is {{ \"count\", \"seconds\" }}: how many within how many seconds, both one at least.";
+
+            if (JSON is not JObject json ||
+                json.Properties().Any(property => property.Name is not "count" and not "seconds") ||
+                json["count"]?.  Type != JTokenType.Integer ||
+                json["seconds"]?.Type != JTokenType.Integer)
+            {
+                return false;
+            }
+
+            var count   = json.Value<Int64>("count");
+            var seconds = json.Value<Int64>("seconds");
+
+            if (count < 1 || count > Int32.MaxValue || seconds < 1 || seconds > (Int64) TimeSpan.FromDays(3650).TotalSeconds)
+                return false;
+
+            Limit = new ACMERateLimit((Int32) count, TimeSpan.FromSeconds(seconds));
+            Error = null;
+            return true;
+
+        }
+
+    }
+
+
+    /// <summary>
     /// What the ACME server of the PKI - RFC 8555, at "/acme/directory" -
     /// signs, for whom and for which names: the "acme" of the "pki" section of
     /// the configuration file.
@@ -129,6 +181,7 @@ namespace cloud.charging.open.PKI.Enrollment
     ///   "http01HTTPSPort": 443,
     ///   "tlsAlpn01Port": 443,
     ///   "caaIdentities": [ "pki.example.org" ],
+    ///   "rateLimits": { "newOrdersPerAccount": { "count": 300, "seconds": 10800 } },
     ///   "termsOfService": "https://pki.example.org/terms"
     /// }
     /// </code>
@@ -155,6 +208,12 @@ namespace cloud.charging.open.PKI.Enrollment
     /// critical property the PKI does not know, nothing is signed. Without
     /// them, CAA is not looked at - the PKI of a charging network signs for
     /// names of its own, which no CAA record names it in.
+    /// </para>
+    /// <para>
+    /// "rateLimits" limit what an account creates (RFC 8555, section 6.6):
+    /// "newOrdersPerAccount" how many new orders it places within so many
+    /// seconds - beyond them the problem "rateLimited", with a Retry-After of
+    /// when the next one is taken. None by default.
     /// </para>
     /// </remarks>
     /// <param name="Default">What an order without a profile is signed as; null for nothing.</param>
@@ -225,6 +284,16 @@ namespace cloud.charging.open.PKI.Enrollment
         /// </summary>
         public Boolean ChecksCAA
             => CAAIdentities.Count > 0;
+
+        #endregion
+
+        #region NewOrdersPerAccount
+
+        /// <summary>
+        /// How many new orders an account places within a window; null for no
+        /// limit.
+        /// </summary>
+        public ACMERateLimit? NewOrdersPerAccount { get; init; }
 
         #endregion
 
@@ -387,6 +456,9 @@ namespace cloud.charging.open.PKI.Enrollment
             json.Add(new JProperty("http01HTTPSPort",          HTTP01HTTPSPort));
             json.Add(new JProperty("tlsAlpn01Port",            TLSALPN01Port));
             json.Add(new JProperty("caaIdentities",            new JArray(CAAIdentities)));
+            json.Add(new JProperty("rateLimits",               NewOrdersPerAccount is ACMERateLimit limit
+                                                                   ? new JObject(new JProperty("newOrdersPerAccount", limit.ToJSON()))
+                                                                   : new JObject()));
             json.Add(new JProperty("termsOfService",           TermsOfService));
 
             return json;
@@ -417,7 +489,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             if (JSON is not JObject json)
             {
-                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"tlsAlpn01Port\", \"caaIdentities\", \"termsOfService\" }.";
+                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"tlsAlpn01Port\", \"caaIdentities\", \"rateLimits\", \"termsOfService\" }.";
                 return false;
             }
 
@@ -600,6 +672,29 @@ namespace cloud.charging.open.PKI.Enrollment
 
             #endregion
 
+            #region Rate limits
+
+            ACMERateLimit? newOrdersPerAccount = null;
+
+            if (json["rateLimits"] is JToken limitsToken && limitsToken.Type != JTokenType.Null)
+            {
+
+                if (limitsToken is not JObject limitsJSON || limitsJSON.Properties().Any(limit => limit.Name != "newOrdersPerAccount"))
+                {
+                    Error = "\"rateLimits\" of \"acme\" is { \"newOrdersPerAccount\": { \"count\", \"seconds\" } }.";
+                    return false;
+                }
+
+                if (limitsJSON["newOrdersPerAccount"] is JToken limitToken && limitToken.Type != JTokenType.Null &&
+                    !ACMERateLimit.TryParse(limitToken, "\"newOrdersPerAccount\" of \"rateLimits\"", out newOrdersPerAccount, out Error))
+                {
+                    return false;
+                }
+
+            }
+
+            #endregion
+
             #region The terms of service
 
             var terms = json["termsOfService"];
@@ -622,7 +717,8 @@ namespace cloud.charging.open.PKI.Enrollment
                                         terms?.Type == JTokenType.String ? terms.Value<String>() : null,
                                         (UInt16) httpsPort,
                                         (UInt16) alpnPort) {
-                           CAAIdentities = caaIdentities
+                           CAAIdentities        = caaIdentities,
+                           NewOrdersPerAccount  = newOrdersPerAccount
                        };
 
             return true;

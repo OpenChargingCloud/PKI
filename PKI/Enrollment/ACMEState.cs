@@ -438,6 +438,9 @@ namespace cloud.charging.open.PKI.Enrollment
         private readonly Dictionary<String, ACMEChallenge>          challenges      = new (StringComparer.Ordinal);
 
         private readonly Dictionary<String, DateTimeOffset>         nonces          = new (StringComparer.Ordinal);
+
+        /// <summary>When each account placed its new orders, within the window of the rate limit.</summary>
+        private readonly Dictionary<String, Queue<DateTimeOffset>>  newOrders       = new (StringComparer.Ordinal);
         private readonly Queue<String>                              nonceQueue      = new ();
 
         private readonly TimeProvider                               timeProvider;
@@ -893,6 +896,46 @@ namespace cloud.charging.open.PKI.Enrollment
         /// <summary>
         /// How many orders of the account are not done yet.
         /// </summary>
+        /// <summary>
+        /// Count a new order of the account against the limit: true where it
+        /// is within it - and counted - false where it is not, with how long
+        /// until the oldest one counted leaves the window.
+        /// </summary>
+        public Boolean TryCountNewOrder(ACMEAccount    Account,
+                                        ACMERateLimit  Limit,
+                                        out TimeSpan   RetryAfter)
+        {
+
+            var now = Now;
+
+            RetryAfter = TimeSpan.Zero;
+
+            lock (Gate)
+            {
+
+                // Accounts whose orders have all left the window are forgotten.
+                foreach (var gone in newOrders.Where(placed => placed.Value.Count == 0 || now - placed.Value.Last() >= Limit.Window).Select(placed => placed.Key).ToList())
+                    newOrders.Remove(gone);
+
+                if (!newOrders.TryGetValue(Account.Id, out var placed))
+                    newOrders[Account.Id] = placed = new Queue<DateTimeOffset>();
+
+                while (placed.Count > 0 && now - placed.Peek() >= Limit.Window)
+                    placed.Dequeue();
+
+                if (placed.Count >= Limit.Count)
+                {
+                    RetryAfter = placed.Peek() + Limit.Window - now;
+                    return false;
+                }
+
+                placed.Enqueue(now);
+                return true;
+
+            }
+
+        }
+
         public Int32 PendingOrdersOf(ACMEAccount Account)
         {
 

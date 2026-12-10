@@ -55,6 +55,12 @@ namespace cloud.charging.open.PKI.Enrollment
         /// </summary>
         public String?  Location     { get; init; }
 
+        /// <summary>
+        /// When the request may succeed again: the Retry-After of a problem
+        /// "rateLimited" (RFC 8555, section 6.6).
+        /// </summary>
+        public TimeSpan? RetryAfter  { get; init; }
+
         public JObject ToJSON()
         {
 
