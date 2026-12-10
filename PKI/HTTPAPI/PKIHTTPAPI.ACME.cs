@@ -1103,7 +1103,7 @@ namespace cloud.charging.open.PKI
                     if (identifier.IsWildcard && !Settings.Challenges.Contains("dns-01"))
                         throw new ACMEProblem(400, "rejectedIdentifier", $"A wildcard - '{Value}' - is proven by dns-01, which is not offered here.");
 
-                    if (!identifier.IsWildcard && !Settings.Challenges.Contains("http-01") && !Settings.Challenges.Contains("dns-01"))
+                    if (!identifier.IsWildcard && !Settings.Challenges.Any(challenge => challenge is "http-01" or "dns-01" or "tls-alpn-01"))
                         throw new ACMEProblem(400, "rejectedIdentifier", $"'{Value}' cannot be proven here.");
 
                     break;
@@ -1130,8 +1130,11 @@ namespace cloud.charging.open.PKI
 
                     identifier = new ACMEIdentifier("ip", address.ToString());
 
-                    if (!Settings.Challenges.Contains("http-01"))
-                        throw new ACMEProblem(400, "rejectedIdentifier", $"An address - '{Value}' - is proven by http-01, which is not offered here.");
+                    // RFC 8738, section 7: an address by http-01, or by
+                    // tls-alpn-01 and its reverse name (section 6) - never by
+                    // dns-01.
+                    if (!Settings.Challenges.Contains("http-01") && !Settings.Challenges.Contains("tls-alpn-01"))
+                        throw new ACMEProblem(400, "rejectedIdentifier", $"An address - '{Value}' - is proven by http-01 or tls-alpn-01, neither of which is offered here.");
 
                     break;
 

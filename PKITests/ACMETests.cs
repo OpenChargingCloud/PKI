@@ -574,7 +574,8 @@ namespace cloud.charging.open.PKI.Tests
         /// tls-alpn-01 (RFC 8737) where the settings name it: an address
         /// proven by Hermod's responder, which the PKI shakes hands with by
         /// "acme-tls/1" and the reverse name of the address (RFC 8738, section
-        /// 6). Without "challenges", it is not offered.
+        /// 6) - offered alone, which is enough for an address and a name both.
+        /// Without "challenges", it is not offered.
         /// </summary>
         [Test]
         public async Task AnAddressIsProvenByTLSALPN01_WhereAskedFor()
@@ -586,7 +587,7 @@ namespace cloud.charging.open.PKI.Tests
 
             await Started(sub => new JObject(
                                      new JProperty("issuer",         sub),
-                                     new JProperty("challenges",     new JArray("http-01", "dns-01", "tls-alpn-01")),
+                                     new JProperty("challenges",     new JArray("tls-alpn-01")),
                                      new JProperty("tlsAlpn01Port",  alpnPort)
                                  ));
 
@@ -598,6 +599,9 @@ namespace cloud.charging.open.PKI.Tests
             var certificate = await client.ObtainCertificateAsync(["127.0.0.1"], [ responder ]);
 
             Assert.That(certificate.Identifiers.Select(identifier => identifier.Value), Is.EqualTo(new[] { "127.0.0.1" }));
+
+            var order       = await client.NewOrderAsync([ ACMEIdentifier.From("alpn.example.org") ]);
+            Assert.That(order.Identifiers.Select(identifier => identifier.Value),       Is.EqualTo(new[] { "alpn.example.org" }), "a name is ordered too, with tls-alpn-01 alone");
             Assert.That(responder.Answered,                                             Is.GreaterThan(0), "the PKI asked the responder");
 
         }
