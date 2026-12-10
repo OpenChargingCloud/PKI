@@ -43,6 +43,8 @@ using cloud.charging.open.PKI.Issuance;
 
 using ACMESettings = cloud.charging.open.PKI.Enrollment.ACMESettings;
 using ACMEProfile  = cloud.charging.open.PKI.Enrollment.ACMEProfile;
+using CAA          = org.GraphDefined.Vanaheimr.Hermod.DNS.CAA;
+using PKIIdentifier = cloud.charging.open.PKI.Enrollment.ACMEIdentifier;
 
 #endregion
 
@@ -325,6 +327,15 @@ namespace cloud.charging.open.PKI.Tests
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "tlsAlpn01Port": 0 }"""), out _, out _),              Is.False);
                 Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "allowedNames": [ "10.0.0.0/33" ] }"""), out _, out _), Is.False);
 
+                Assert.That(alpn.ChecksCAA,                                                                                                                    Is.False, "CAA is looked at where the settings name the CA's identities");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "caaIdentities": [ "PKI.example.org", "pki.example.org", "ca.example.net" ] }"""), out var caa, out _), Is.True);
+                Assert.That(caa!.CAAIdentities,                                                                                                                Is.EqualTo(new[] { "pki.example.org", "ca.example.net" }), "lower case, once each");
+                Assert.That(caa.ChecksCAA,                                                                                                                     Is.True);
+                Assert.That(ACMESettings.TryParse(caa.ToJSON(), out var caaAgain, out _), Is.True);
+                Assert.That(caaAgain!.CAAIdentities,                                                                                                           Is.EqualTo(caa.CAAIdentities), "read as written");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "caaIdentities": [ "https://pki.example.org" ] }"""), out _, out _), Is.False, "a domain, not a URL");
+                Assert.That(ACMESettings.TryParse(JObject.Parse($$"""{ "issuer": "{{issuer}}", "caaIdentities": "pki.example.org" }"""), out _, out _),           Is.False, "a list");
+
             });
 
         }
@@ -490,6 +501,135 @@ namespace cloud.charging.open.PKI.Tests
 
             Assert.That(certificate.Identifiers.Select(identifier => identifier.Value), Is.EqualTo(new[] { "127.0.0.1" }));
             Assert.That(responder.Answered,                                             Is.GreaterThan(0), "the PKI asked the responder");
+
+        }
+
+        #endregion
+
+        #region TheCAARecordsOfANameAreReadAsRFC8659Says()
+
+        /// <summary>
+        /// The CAA records of RFC 8659 as the PKI reads them: the first RRset
+        /// climbing from the name, "issue" and "issuewild", a critical property
+        /// not known, a value that does not parse, an address, and a name
+        /// server that fails.
+        /// </summary>
+        [Test]
+        public async Task TheCAARecordsOfANameAreReadAsRFC8659Says()
+        {
+
+            await Started();
+
+            var records = new Dictionary<String, CAA[]>(StringComparer.OrdinalIgnoreCase) {
+                              [ "example.org" ]                  = [ Record(0,   "issue",      "pki.example.org") ],
+                              [ "other.example.org" ]            = [ Record(0,   "issue",      "another-ca.example") ],
+                              [ "both.example.org" ]             = [ Record(0,   "issue",      "another-ca.example"),
+                                                                     Record(0,   "issue",      " PKI.Example.Org ; accounturi=https://pki.example.org/acme/acct/1") ],
+                              [ "nobody.example.org" ]           = [ Record(0,   "issue",      ";") ],
+                              [ "garbled.example.org" ]          = [ Record(0,   "issue",      "%%%%%"),
+                                                                     Record(0,   "issue",      "pki.example.org; =x") ],
+                              [ "wild.example.org" ]             = [ Record(0,   "issue",      "pki.example.org"),
+                                                                     Record(0,   "issuewild",  ";") ],
+                              [ "critical.example.org" ]         = [ Record(128, "tbs",        "unknown"),
+                                                                     Record(0,   "issue",      "pki.example.org") ],
+                              [ "notcritical.example.org" ]      = [ Record(0,   "tbs",        "unknown"),
+                                                                     Record(0,   "issue",      "pki.example.org") ],
+                              [ "iodef.example.net" ]            = [ Record(0,   "iodef",      "mailto:caa@example.net") ],
+                              [ "criticaliodef.example.net" ]    = [ Record(128, "iodef",      "mailto:caa@example.net") ]
+                          };
+
+            var asked = new List<String>();
+
+            pki!.ACMEValidator.LookupCAA = (name, _) => {
+                                               lock (asked)
+                                                   asked.Add(name);
+                                               return name == "failing.example.com"
+                                                          ? throw new TimeoutException("no answer")
+                                                          : Task.FromResult<IReadOnlyList<CAA>>(records.TryGetValue(name, out var found) ? found : []);
+                                           };
+
+            async Task<String?> Check(String Value, String Type = "dns")
+                => (await pki.ACMEValidator.CheckCAAAsync(new PKIIdentifier(Type, Value), [ "pki.example.org" ]))?.Type;
+
+            await Assert.MultipleAsync(async () => {
+
+                Assert.That(await Check("www.example.org"),           Is.Null,          "the parent's \"issue\" of this CA");
+                Assert.That(asked,                                    Is.EqualTo(new[] { "www.example.org", "example.org" }), "climbing stops at the first RRset");
+
+                Assert.That(await Check("www.example.com"),           Is.Null,          "no CAA at all");
+                Assert.That(asked,                                    Does.Contain("com").And.Not.Contain(""), "up to the top label, the root not asked");
+
+                Assert.That(await Check("www.other.example.org"),     Is.EqualTo("caa"), "the first RRset names another CA, the one of the parent does not count");
+                Assert.That(await Check("both.example.org"),          Is.Null,          "of several, one naming this CA, case and parameters aside");
+                Assert.That(await Check("nobody.example.org"),        Is.EqualTo("caa"), "\";\" names nobody");
+                Assert.That(await Check("garbled.example.org"),       Is.EqualTo("caa"), "a value that does not parse names nobody");
+
+                Assert.That(await Check("wild.example.org"),          Is.Null,          "\"issuewild\" is not looked at for a name of no wildcard");
+                Assert.That(await Check("*.wild.example.org"),        Is.EqualTo("caa"), "\"issuewild\" alone for a wildcard where there is one");
+                Assert.That(await Check("*.example.org"),             Is.Null,          "\"issue\" for a wildcard where there is no \"issuewild\"");
+
+                Assert.That(await Check("critical.example.org"),      Is.EqualTo("caa"), "a critical property not known forbids it");
+                Assert.That(await Check("notcritical.example.org"),   Is.Null,          "one not critical does not");
+                Assert.That(await Check("iodef.example.net"),         Is.Null,          "\"iodef\" alone restricts nothing");
+                Assert.That(await Check("criticaliodef.example.net"), Is.EqualTo("caa"), "a critical \"iodef\", which the PKI does not report to, forbids it");
+
+                Assert.That(await Check("www.failing.example.com"),   Is.EqualTo("dns"), "nothing is signed without the records");
+                Assert.That(await Check("192.0.2.1", "ip"),           Is.Null,          "CAA says nothing of addresses");
+
+            });
+
+            static CAA Record(Byte Flags, String Tag, String Value)
+                => new (org.GraphDefined.Vanaheimr.Hermod.DNS.DomainName.Parse("example.org"),
+                        org.GraphDefined.Vanaheimr.Hermod.DNS.DNSQueryClasses.IN,
+                        TimeSpan.FromMinutes(5),
+                        Flags,
+                        Tag,
+                        Value);
+
+        }
+
+        #endregion
+
+        #region CAAIsCheckedRightBeforeSigning_WhereTheSettingsNameTheCA()
+
+        /// <summary>
+        /// With "caaIdentities", the directory names them (RFC 8555, section
+        /// 7.1.1), and a ready order of a name whose CAA records name another
+        /// CA is refused at its finalization with the problem "caa", and is
+        /// invalid; one of a name without CAA records is signed.
+        /// </summary>
+        [Test]
+        public async Task CAAIsCheckedRightBeforeSigning_WhereTheSettingsNameTheCA()
+        {
+
+            await Started(sub => new JObject(
+                                     new JProperty("issuer",         sub),
+                                     new JProperty("caaIdentities",  new JArray("pki.example.org"))
+                                 ));
+
+            var forbidden = new [] { new CAA(org.GraphDefined.Vanaheimr.Hermod.DNS.DomainName.Parse("forbidden.example.org"),
+                                             org.GraphDefined.Vanaheimr.Hermod.DNS.DNSQueryClasses.IN,
+                                             TimeSpan.FromMinutes(5),
+                                             0, "issue", "another-ca.example") };
+
+            pki!.ACMEValidator.LookupCAA = (name, _) => Task.FromResult<IReadOnlyList<CAA>>(name == "forbidden.example.org" ? forbidden : []);
+
+            using var http   = new HttpClient();
+            var directory    = JObject.Parse(await http.GetStringAsync(pki.ACMEDirectoryAt()));
+
+            Assert.That(directory["meta"]?["caaIdentities"]?.Values<String>(), Is.EqualTo(new[] { "pki.example.org" }));
+
+            using var client = NewClient();
+            await client.CreateAccountAsync();
+
+            var e = await Assert.ThrowsAsync<ACMEException>(() => client.ObtainCertificateAsync(["www.forbidden.example.org"], [ DNS01() ]));
+
+            Assert.That(e!.Problem?.ShortType,                                     Is.EqualTo("caa"), e.Message);
+            Assert.That(pki.Store.Find(CommonName: "www.forbidden.example.org"),   Is.Empty);
+
+            var certificate = await client.ObtainCertificateAsync(["www.allowed.example.org"], [ DNS01() ]);
+
+            Assert.That(certificate.Identifiers.Select(identifier => identifier.Value), Is.EqualTo(new[] { "www.allowed.example.org" }));
 
         }
 

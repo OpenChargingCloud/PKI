@@ -128,6 +128,7 @@ namespace cloud.charging.open.PKI.Enrollment
     ///   "http01Port": 80,
     ///   "http01HTTPSPort": 443,
     ///   "tlsAlpn01Port": 443,
+    ///   "caaIdentities": [ "pki.example.org" ],
     ///   "termsOfService": "https://pki.example.org/terms"
     /// }
     /// </code>
@@ -146,6 +147,14 @@ namespace cloud.charging.open.PKI.Enrollment
     /// With "externalAccountRequired", an account is opened with a key of the
     /// PKI's own only (RFC 8555, section 7.3.4): one that somebody who may sign
     /// certificates made for it, once.
+    /// </para>
+    /// <para>
+    /// With "caaIdentities", the domains CAA records name the PKI by (RFC 8659,
+    /// RFC 8555, section 7.1.1), the CAA records of every name are checked
+    /// right before it is signed for: where they name other CAs only, or a
+    /// critical property the PKI does not know, nothing is signed. Without
+    /// them, CAA is not looked at - the PKI of a charging network signs for
+    /// names of its own, which no CAA record names it in.
     /// </para>
     /// </remarks>
     /// <param name="Default">What an order without a profile is signed as; null for nothing.</param>
@@ -191,9 +200,31 @@ namespace cloud.charging.open.PKI.Enrollment
         private static readonly Regex ProfileName = new ("^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$", RegexOptions.Compiled);
 
         /// <summary>
+        /// A domain as CAA names an issuer: letters, digits and hyphens of
+        /// labels (RFC 8659, section 4.2, "issuer-domain-name").
+        /// </summary>
+        private static readonly Regex IssuerDomainName = new (@"^(?=.{1,253}$)[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*$", RegexOptions.Compiled);
+
+        /// <summary>
         /// ACME signing nothing.
         /// </summary>
         public static readonly ACMESettings None = new (null, new Dictionary<String, ACMEProfile>(), false, [], DefaultChallenges);
+
+        #endregion
+
+        #region CAAIdentities
+
+        /// <summary>
+        /// The domains CAA records name the PKI by, lower case; none for CAA
+        /// not looked at.
+        /// </summary>
+        public IReadOnlyList<String> CAAIdentities { get; init; } = [];
+
+        /// <summary>
+        /// Whether the CAA records of a name are checked before it is signed for.
+        /// </summary>
+        public Boolean ChecksCAA
+            => CAAIdentities.Count > 0;
 
         #endregion
 
@@ -355,6 +386,7 @@ namespace cloud.charging.open.PKI.Enrollment
             json.Add(new JProperty("http01Port",               HTTP01Port));
             json.Add(new JProperty("http01HTTPSPort",          HTTP01HTTPSPort));
             json.Add(new JProperty("tlsAlpn01Port",            TLSALPN01Port));
+            json.Add(new JProperty("caaIdentities",            new JArray(CAAIdentities)));
             json.Add(new JProperty("termsOfService",           TermsOfService));
 
             return json;
@@ -385,7 +417,7 @@ namespace cloud.charging.open.PKI.Enrollment
 
             if (JSON is not JObject json)
             {
-                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"tlsAlpn01Port\", \"termsOfService\" }.";
+                Error = "\"acme\" is { \"issuer\", \"profile\", \"validDays\", \"profiles\", \"externalAccountRequired\", \"allowedNames\", \"challenges\", \"http01Port\", \"http01HTTPSPort\", \"tlsAlpn01Port\", \"caaIdentities\", \"termsOfService\" }.";
                 return false;
             }
 
@@ -537,6 +569,37 @@ namespace cloud.charging.open.PKI.Enrollment
 
             #endregion
 
+            #region CAA
+
+            var caaIdentities = new List<String>();
+
+            if (json["caaIdentities"] is JToken caaToken && caaToken.Type != JTokenType.Null)
+            {
+
+                if (caaToken is not JArray caaArray || caaArray.Any(entry => entry.Type != JTokenType.String))
+                {
+                    Error = "\"caaIdentities\" of \"acme\" is a list of the domains CAA records name the PKI by: [ \"pki.example.org\" ].";
+                    return false;
+                }
+
+                foreach (var entry in caaArray.Select(entry => entry.Value<String>()!.Trim()))
+                {
+
+                    if (!IssuerDomainName.IsMatch(entry))
+                    {
+                        Error = $"'{entry}' of \"caaIdentities\" is no domain a CAA record could name (RFC 8659, section 4.2).";
+                        return false;
+                    }
+
+                    if (!caaIdentities.Contains(entry.ToLowerInvariant()))
+                        caaIdentities.Add(entry.ToLowerInvariant());
+
+                }
+
+            }
+
+            #endregion
+
             #region The terms of service
 
             var terms = json["termsOfService"];
@@ -558,7 +621,9 @@ namespace cloud.charging.open.PKI.Enrollment
                                         (UInt16) port,
                                         terms?.Type == JTokenType.String ? terms.Value<String>() : null,
                                         (UInt16) httpsPort,
-                                        (UInt16) alpnPort);
+                                        (UInt16) alpnPort) {
+                           CAAIdentities = caaIdentities
+                       };
 
             return true;
 

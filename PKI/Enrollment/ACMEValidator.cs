@@ -26,6 +26,7 @@ using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
+using System.Text.RegularExpressions;
 
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 
@@ -38,7 +39,8 @@ namespace cloud.charging.open.PKI.Enrollment
     /// What looks at a challenge of ACME (RFC 8555, section 8): http-01 by a
     /// GET of the key authorization from the name, dns-01 by its digest in a
     /// TXT record below it, tls-alpn-01 (RFC 8737) by its digest in the
-    /// certificate the name shows to a TLS handshake of "acme-tls/1".
+    /// certificate the name shows to a TLS handshake of "acme-tls/1" - and at
+    /// the CAA records of a name (RFC 8659), before it is signed for.
     /// </summary>
     /// <remarks>
     /// The answer is never shown to whoever asked, but for whether it was
@@ -85,6 +87,14 @@ namespace cloud.charging.open.PKI.Enrollment
         /// servers of the node by default; something else on a bench.
         /// </summary>
         public Func<String, CancellationToken, Task<IReadOnlyList<String>>>  LookupTXT  { get; set; }
+
+        /// <summary>
+        /// The CAA records of a name - not of its parents: those are asked one
+        /// by one. Through the name servers of the node by default; something
+        /// else on a bench. Throws where the name servers did not answer, or
+        /// failed: an answer of no records, or of no such name, is none.
+        /// </summary>
+        public Func<String, CancellationToken, Task<IReadOnlyList<CAA>>>     LookupCAA  { get; set; }
 
         /// <summary>
         /// How long a look at a challenge may take.
@@ -137,6 +147,23 @@ namespace cloud.charging.open.PKI.Enrollment
                                                  CancellationToken:  cancellationToken);
 
                 return [.. info.Answers.OfType<TXT>().Select(txt => String.Concat(txt.Strings))];
+
+            };
+
+            LookupCAA = async (name, cancellationToken) => {
+
+                var info = await DNSClient.Query(DNSServiceName.Parse(name),
+                                                 [ DNSResourceRecordTypes.CAA ],
+                                                 ForceUpdate:        true,
+                                                 CancellationToken:  cancellationToken);
+
+                if (info.IsTimeout)
+                    throw new TimeoutException($"no name server answered for the CAA records of '{name}'");
+
+                if (info.ResponseCode is not DNSResponseCodes.NoError and not DNSResponseCodes.NameError)
+                    throw new InvalidOperationException($"the name server answered {info.ResponseCode} for the CAA records of '{name}'");
+
+                return [.. info.Answers.OfType<CAA>()];
 
             };
 
@@ -366,6 +393,111 @@ namespace cloud.charging.open.PKI.Enrollment
         }
 
         #endregion
+
+        #region CheckCAAAsync(Identifier, Identities, CancellationToken = default)
+
+        /// <summary>
+        /// The tags of CAA the PKI acts on (RFC 8659, sections 4.2 and 4.3): a
+        /// critical property of any other - "iodef" among them, as the PKI
+        /// reports nothing - forbids a certificate (section 4.1).
+        /// </summary>
+        public static readonly IReadOnlyList<String> KnownCAATags = [ "issue", "issuewild" ];
+
+        /// <summary>
+        /// The value of "issue" and "issuewild" (RFC 8659, section 4.2): an
+        /// issuer-domain-name, or none, then ";" and parameters, or none.
+        /// </summary>
+        private static readonly Regex IssueValue = new (@"^[ \t]*(?<issuer>[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*)?[ \t]*" +
+                                                        @"(?:;[ \t]*(?:[A-Za-z0-9](?:-*[A-Za-z0-9])*[ \t]*=[ \t]*[\x21-\x3A\x3C-\x7E]*[ \t]*(?:;[ \t]*[A-Za-z0-9](?:-*[A-Za-z0-9])*[ \t]*=[ \t]*[\x21-\x3A\x3C-\x7E]*[ \t]*)*)?)?$",
+                                                        RegexOptions.Compiled);
+
+        /// <summary>
+        /// Whether the CAA records of the identifier let a CA of the given
+        /// identities sign for it (RFC 8659, section 3): null where they do, or
+        /// where the identifier is an address, which CAA says nothing of - and
+        /// otherwise why not, as the problem "caa", or "dns" where the records
+        /// could not be read.
+        /// </summary>
+        /// <remarks>
+        /// The Relevant RRset is the first CAA RRset of the name or, climbing,
+        /// of a parent of it, the root not asked; a wildcard's is its base
+        /// name's. The parameters of RFC 8657 are not acted on: a CA that does
+        /// so asks a resolver that validates DNSSEC (section 5.6), which the
+        /// node's name servers need not be.
+        /// </remarks>
+        /// <param name="Identifier">The identifier: "dns", a wildcard's too, or "ip".</param>
+        /// <param name="Identities">The domains CAA records name this CA by.</param>
+        /// <param name="CancellationToken">To give up.</param>
+        public async Task<ACMEProblem?> CheckCAAAsync(ACMEIdentifier         Identifier,
+                                                      IEnumerable<String>    Identities,
+                                                      CancellationToken      CancellationToken = default)
+        {
+
+            if (Identifier.Type != "dns")
+                return null;
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(CancellationToken);
+            timeout.CancelAfter(Timeout);
+
+            var name         = Identifier.Proven.TrimEnd('.').ToLowerInvariant();
+            IReadOnlyList<CAA> relevant = [];
+            var at           = name;
+
+            for (var labels = name.Split('.'); labels.Length > 0; labels = labels[1..])
+            {
+
+                at = String.Join('.', labels);
+
+                try
+                {
+                    relevant = await LookupCAA(at, timeout.Token);
+                }
+                catch (Exception e) when (e is not OperationCanceledException || !CancellationToken.IsCancellationRequested)
+                {
+                    return new ACMEProblem(400, "dns", $"The CAA records of '{at}' could not be read, and '{Identifier.Value}' is not signed for without them: {e.Message}");
+                }
+
+                if (relevant.Count > 0)
+                    break;
+
+            }
+
+            if (relevant.Count == 0)
+                return null;
+
+            if (relevant.FirstOrDefault(record => (record.Flags & 0x80) != 0 && !KnownCAATags.Contains(record.Tag.ToLowerInvariant())) is CAA critical)
+                return new ACMEProblem(403, "caa", $"The CAA records of '{at}' have the critical property '{critical.Tag}', which this CA does not know: it signs nothing for '{Identifier.Value}' (RFC 8659, section 4.1).");
+
+            var identities   = new HashSet<String>(Identities, StringComparer.OrdinalIgnoreCase);
+
+            // RFC 8659, section 4.3: "issuewild" alone counts for a wildcard
+            // where there is one, and never for any other name.
+            var tag          = Identifier.IsWildcard && relevant.Any(record => record.Tag.Equals("issuewild", StringComparison.OrdinalIgnoreCase))
+                                   ? "issuewild"
+                                   : "issue";
+
+            var properties   = relevant.Where(record => record.Tag.Equals(tag, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+            // Only "iodef", or properties not known and not critical: CAA does
+            // not restrict issuance (RFC 8659, section 3).
+            if (properties.Length == 0)
+                return null;
+
+            // A value that is no "issue-value" is as one that names nobody
+            // (section 4.2); of several, one naming this CA is enough.
+            if (properties.Any(property => IssueValue.Match(property.Value) is { Success: true } match &&
+                                           match.Groups["issuer"].Success &&
+                                           identities.Contains(match.Groups["issuer"].Value)))
+            {
+                return null;
+            }
+
+            return new ACMEProblem(403, "caa", $"The CAA records of '{at}' do not name this CA in an \"{tag}\" property: it signs nothing for '{Identifier.Value}' (RFC 8659, section 3).");
+
+        }
+
+        #endregion
+
 
         #region (private) DNS01(Identifier, KeyAuthorization, CancellationToken)
 

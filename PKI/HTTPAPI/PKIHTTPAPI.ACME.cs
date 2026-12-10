@@ -175,7 +175,7 @@ namespace cloud.charging.open.PKI
             ACMEPost(acme, "order/{id}",        ACMEKey.Account,   (request, jws) => ACMEGetOrder     (request, jws, IdOfACME(request)));
             ACMEPost(acme, "authz/{id}",        ACMEKey.Account,   (request, jws) => ACMEAuthz        (request, jws, IdOfACME(request)));
             ACMEPost(acme, "chall/{id}",        ACMEKey.Account,   (request, jws) => ACMEChallenge    (request, jws, IdOfACME(request)));
-            ACMEPost(acme, "finalize/{id}",     ACMEKey.Account,   (request, jws) => ACMEFinalize     (request, jws, IdOfACME(request)));
+            ACMEPost(acme, "finalize/{id}",     ACMEKey.Account,   (request, jws) => ACMEFinalizeAsync(request, jws, IdOfACME(request)));
             ACMEPost(acme, "cert/{id}",         ACMEKey.Account,   (request, jws) => ACMECertificate  (request, jws, IdOfACME(request)));
             ACMEPost(acme, "cert/{id}/alternate/{n}",
                                                 ACMEKey.Account,   (request, jws) => ACMECertificate  (request, jws, IdOfACME(request),
@@ -189,10 +189,17 @@ namespace cloud.charging.open.PKI
                               ACMEKey                                           Key,
                               Func<HTTPRequest, ACMERequest, HTTPResponse>      Handler)
 
+            => ACMEPost(API, Path, Key, (request, jws) => Task.FromResult(Handler(request, jws)));
+
+        private void ACMEPost(HTTPAPI                                           API,
+                              String                                            Path,
+                              ACMEKey                                           Key,
+                              Func<HTTPRequest, ACMERequest, Task<HTTPResponse>> Handler)
+
         {
 
             API.AddHandler(HTTPPath.Root + Path,
-                           request => Task.FromResult(ACMEHandle(request, Key, Handler)),
+                           request => ACMEHandleAsync(request, Key, Handler),
                            HTTPMethod.POST);
 
             // RFC 8555, section 6.3: a GET of what is POSTed to, or fetched by
@@ -490,6 +497,10 @@ namespace cloud.charging.open.PKI
                                new JProperty("website",                  PKI.WebInterfaceURL.ToString()),
                                new JProperty("externalAccountRequired",  settings.ExternalAccountRequired)
                            );
+
+            // RFC 8555, section 7.1.1: the names CAA records give this CA.
+            if (settings.ChecksCAA)
+                meta.Add(new JProperty("caaIdentities", new JArray(settings.CAAIdentities)));
 
             if (settings.TermsOfService is String terms)
                 meta.AddFirst(new JProperty("termsOfService", terms));
@@ -1307,6 +1318,71 @@ namespace cloud.charging.open.PKI
 
         #endregion
 
+        #region (private) ACMEFinalizeAsync(Request, JWS, Id)
+
+        /// <summary>
+        /// POST /acme/finalize/{id}: where the PKI checks CAA, the CAA records
+        /// of every name of a ready order are looked at first, right before it
+        /// is signed for (RFC 8659, section 3) - an authorization may be weeks
+        /// old. Where they forbid it, the order is invalid with the problem
+        /// "caa" (RFC 8555, section 6.7), a subproblem for each name of
+        /// several; then the CSR is signed as ever.
+        /// </summary>
+        private async Task<HTTPResponse> ACMEFinalizeAsync(HTTPRequest  Request,
+                                                           ACMERequest  JWS,
+                                                           String       Id)
+        {
+
+            var settings = PKI.ACME;
+            var order    = OwnOrder(JWS, Id);
+
+            String status;
+
+            lock (PKI.ACMEState.Gate)
+                status = order.StatusAt(PKI.ACMEState.Now);
+
+            if (settings.ChecksCAA && status == "ready")
+            {
+
+                var problems = new List<(ACMEProblem Problem, ACMEIdentifier Identifier)>();
+
+                foreach (var identifier in order.Identifiers)
+                    if (await PKI.ACMEValidator.CheckCAAAsync(identifier, settings.CAAIdentities) is ACMEProblem problem)
+                        problems.Add((problem, identifier));
+
+                if (problems.Count > 0)
+                {
+
+                    var refused = problems.Count == 1
+                                      ? problems[0].Problem
+                                      : new ACMEProblem(403, problems.All(problem => problem.Problem.Type == problems[0].Problem.Type) ? problems[0].Problem.Type : "caa",
+                                                        $"{problems.Count} of the names are not signed for: {String.Join(" ", problems.Select(problem => problem.Problem.Message))}") {
+                                            More = new JObject(new JProperty("subproblems", new JArray(problems.Select(problem => new JObject(
+                                                                                                        new JProperty("type",        $"urn:ietf:params:acme:error:{problem.Problem.Type}"),
+                                                                                                        new JProperty("detail",      problem.Problem.Message),
+                                                                                                        new JProperty("identifier",  problem.Identifier.ToJSON()))))))
+                                        };
+
+                    lock (PKI.ACMEState.Gate)
+                    {
+                        if (order.CertificateId is null && order.StatusAt(PKI.ACMEState.Now) == "ready")
+                            order.Error = refused;
+                    }
+
+                    Log.Info($"ACME: the order '{order.Id}' of the account '{order.Account.Id}' is not signed for by CAA: {refused.Message}", "pki", "acme");
+
+                    throw refused;
+
+                }
+
+            }
+
+            return ACMEFinalize(Request, JWS, Id);
+
+        }
+
+        #endregion
+
         #region (private) ACMEFinalize(Request, JWS, Id)
 
         /// <summary>
@@ -1714,6 +1790,25 @@ namespace cloud.charging.open.PKI
         private sealed record ACMERequest(ACMEJWS       JWS,
                                           ACMEAccount?  Account,
                                           String        Base);
+
+        private async Task<HTTPResponse> ACMEHandleAsync(HTTPRequest                                         Request,
+                                                         ACMEKey                                             Key,
+                                                         Func<HTTPRequest, ACMERequest, Task<HTTPResponse>>  Handler)
+        {
+            try
+            {
+                return await Handler(Request, VerifyACME(Request, Key));
+            }
+            catch (ACMEProblem problem)
+            {
+                return ACMEProblemResponse(Request, problem);
+            }
+            catch (Exception e)
+            {
+                Log.Error($"ACME: {Request.Path} failed: {e.Message}", "pki", "acme");
+                return ACMEProblemResponse(Request, new ACMEProblem(500, "serverInternal", "Something went wrong inside the PKI."));
+            }
+        }
 
         private HTTPResponse ACMEHandle(HTTPRequest                                   Request,
                                         ACMEKey                                       Key,
