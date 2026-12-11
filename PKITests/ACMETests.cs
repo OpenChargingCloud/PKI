@@ -1025,6 +1025,330 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region The operator's JSON API of ACME
+
+        // What no ACME client reaches: below "v1/pki/acme" of the JSON API, the
+        // settings, the accounts and the keys of external account bindings. The
+        // PKIConformanceTests configure the PKI in-process, so their mutation
+        // sweep found all of it unwatched (MUTATION.md there, the block
+        // "operator"); these are the tests that watch it.
+
+        /// <summary>
+        /// A request below "v1/pki/acme" of the JSON API as the given account,
+        /// or as nobody where none is given - and, where CrossSite, as a browser
+        /// sends one that another site made it send (Sec-Fetch-Site).
+        /// </summary>
+        private async Task<(HttpStatusCode Status, String Body)> OperatorAPI(HttpMethod                  Method,
+                                                                             String                      Path,
+                                                                             AuthenticationHeaderValue?  Who,
+                                                                             String?                     Body        = null,
+                                                                             Boolean                     CrossSite   = false)
+        {
+
+            using var http     = new HttpClient { BaseAddress = new Uri(pki!.WebInterfaceURL.ToString()), Timeout = TimeSpan.FromSeconds(30) };
+            using var request  = new HttpRequestMessage(Method, "api/v1/pki/acme" + Path);
+
+            if (Body is not null)
+                request.Content = new StringContent(Body, Encoding.UTF8, "application/json");
+
+            if (Who is not null)
+                request.Headers.Authorization = Who;
+
+            if (CrossSite)
+                request.Headers.Add("Sec-Fetch-Site", "cross-site");
+
+            using var response = await http.SendAsync(request);
+
+            return (response.StatusCode, await response.Content.ReadAsStringAsync());
+
+        }
+
+        #region NobodySignedIn_SeesOrChangesNothingOfACME()
+
+        [Test]
+        public async Task NobodySignedIn_SeesOrChangesNothingOfACME()
+        {
+
+            await Started();
+
+            var admin        = await Account(User_Id.Parse("admin10"), "systemadmin");
+            var (_, made)    = await OperatorAPI(HttpMethod.Post, "/eab", admin, """{ "description": "CSMS 10" }""");
+            var kid          = JObject.Parse(made).Value<String>("kid")!;
+
+            using var client = NewClient();
+            await client.CreateAccountAsync(["csms10@example.org"]);
+            var account      = pki!.ACMEState.Accounts().Single();
+
+            foreach (var (method, path, body) in new (HttpMethod, String, String?)[] {
+                                                     (HttpMethod.Get,     "",                         null),
+                                                     (HttpMethod.Put,     "",                         "{}"),
+                                                     (HttpMethod.Get,     "/accounts",                null),
+                                                     (HttpMethod.Delete,  "/accounts/" + account.Id,  null),
+                                                     (HttpMethod.Get,     "/eab",                     null),
+                                                     (HttpMethod.Post,    "/eab",                     "{}"),
+                                                     (HttpMethod.Delete,  "/eab/" + kid,              null)
+                                                 })
+            {
+                var (status, answer) = await OperatorAPI(method, path, null, body);
+                Assert.That(status, Is.EqualTo(HttpStatusCode.Unauthorized), $"{method} {path}: {answer}");
+            }
+
+            Assert.That(pki.ACME.Enabled,                                Is.True,     "ACME still signs");
+            Assert.That(pki.ACMEState.Account(account.Id)!.Status,       Is.EqualTo("valid"));
+            Assert.That(pki.ACMEState.ExternalAccountKey(kid),           Is.Not.Null);
+            Assert.That(pki.ACMEState.ExternalAccountKeys().Count,       Is.EqualTo(1), "no key made");
+
+        }
+
+        #endregion
+
+        #region AChangeOfACMEFromAnotherSite_IsRefused_ARead_IsNot()
+
+        /// <summary>
+        /// A change that a browser says another site made it send is refused
+        /// before it is looked at, whoever's credentials it carries; a read is
+        /// answered - what the other site gets to see of it, CORS says.
+        /// </summary>
+        [Test]
+        public async Task AChangeOfACMEFromAnotherSite_IsRefused_ARead_IsNot()
+        {
+
+            await Started();
+
+            var admin        = await Account(User_Id.Parse("admin11"), "systemadmin");
+            var (_, made)    = await OperatorAPI(HttpMethod.Post, "/eab", admin, """{ "description": "CSMS 11" }""");
+            var kid          = JObject.Parse(made).Value<String>("kid")!;
+
+            using var client = NewClient();
+            await client.CreateAccountAsync(["csms11@example.org"]);
+            var account      = pki!.ACMEState.Accounts().Single();
+
+            foreach (var (method, path, body) in new (HttpMethod, String, String?)[] {
+                                                     (HttpMethod.Put,     "",                         "{}"),
+                                                     (HttpMethod.Delete,  "/accounts/" + account.Id,  null),
+                                                     (HttpMethod.Post,    "/eab",                     "{}"),
+                                                     (HttpMethod.Delete,  "/eab/" + kid,              null)
+                                                 })
+            {
+                var (status, answer) = await OperatorAPI(method, path, admin, body, CrossSite: true);
+                Assert.That(status, Is.EqualTo(HttpStatusCode.Forbidden), $"{method} {path}: {answer}");
+            }
+
+            Assert.That(pki.ACME.Enabled,                                Is.True,     "ACME still signs");
+            Assert.That(pki.ACMEState.Account(account.Id)!.Status,       Is.EqualTo("valid"));
+            Assert.That(pki.ACMEState.ExternalAccountKey(kid),           Is.Not.Null);
+            Assert.That(pki.ACMEState.ExternalAccountKeys().Count,       Is.EqualTo(1), "no key made");
+
+            foreach (var path in new[] { "", "/accounts", "/eab" })
+            {
+                var (status, answer) = await OperatorAPI(HttpMethod.Get, path, admin, CrossSite: true);
+                Assert.That(status, Is.EqualTo(HttpStatusCode.OK), $"GET {path}: {answer}");
+            }
+
+        }
+
+        #endregion
+
+        #region AnAccountOfACME_IsListed_AndDeactivatedByTheAdministrator()
+
+        [Test]
+        public async Task AnAccountOfACME_IsListed_AndDeactivatedByTheAdministrator()
+        {
+
+            await Started();
+
+            var admin      = await Account(User_Id.Parse("admin12"),     "systemadmin");
+            var registrar  = await Account(User_Id.Parse("registrar12"), "registrar");
+            var operator_  = await Account(User_Id.Parse("operator12"),  "operator");
+
+            using var first  = NewClient();
+            using var second = NewClient();
+            await first. CreateAccountAsync(["first@example.org"]);
+            await second.CreateAccountAsync(["second@example.org"]);
+
+            var id = pki!.ACMEState.Accounts().Single(account => account.Contacts.Contains("mailto:first@example.org")).Id;
+
+            #region Listed, to whoever may read
+
+            var (status, body) = await OperatorAPI(HttpMethod.Get, "", operator_);
+            Assert.That(status,                                      Is.EqualTo(HttpStatusCode.OK), body);
+            Assert.That(JObject.Parse(body).Value<Int32>("accounts"), Is.EqualTo(2));
+
+            (status, body) = await OperatorAPI(HttpMethod.Get, "/accounts", operator_);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), body);
+
+            var listed = JArray.Parse(body).Cast<JObject>().Single(account => account.Value<String>("id") == id);
+            Assert.That(listed.Value<String>("status"),               Is.EqualTo("valid"));
+            Assert.That(listed["contact"]!.Values<String>(),          Is.EqualTo(new[] { "mailto:first@example.org" }));
+            Assert.That(listed.Value<String>("keyType"),              Is.EqualTo("EC P-256"));
+            Assert.That(listed.Value<Int32>("certificates"),          Is.EqualTo(0));
+
+            #endregion
+
+            #region Deactivated by the administrator alone, and once
+
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/accounts/" + id, operator_)).Status,  Is.EqualTo(HttpStatusCode.Forbidden));
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/accounts/" + id, registrar)).Status,  Is.EqualTo(HttpStatusCode.Forbidden));
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/accounts/none",  admin)).Status,      Is.EqualTo(HttpStatusCode.NotFound));
+            Assert.That(pki.ACMEState.Account(id)!.Status, Is.EqualTo("valid"));
+
+            (status, body) = await OperatorAPI(HttpMethod.Delete, "/accounts/" + id, admin);
+            Assert.That(status,                                     Is.EqualTo(HttpStatusCode.OK), body);
+            Assert.That(JObject.Parse(body).Value<String>("status"), Is.EqualTo("deactivated"));
+            Assert.That(pki.ACMEState.Account(id)!.Status,          Is.EqualTo("deactivated"));
+
+            (status, body) = await OperatorAPI(HttpMethod.Delete, "/accounts/" + id, admin);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Conflict), body);
+
+            (status, body) = await OperatorAPI(HttpMethod.Get, "", admin);
+            Assert.That(JObject.Parse(body).Value<Int32>("accounts"), Is.EqualTo(1), "a valid account is counted, a deactivated one not");
+
+            #endregion
+
+            // Its key signs nothing any more (RFC 8555, section 7.3.6).
+            var e = await Assert.ThrowsAsync<ACMEException>(() => first.ObtainCertificateAsync(["localhost"], [ http01! ]));
+            Assert.That(e!.Problem?.ShortType, Is.EqualTo("unauthorized"));
+
+        }
+
+        #endregion
+
+        #region AKeyOfABinding_IsMadeListedAndTakenAway_ByWhoMaySign()
+
+        [Test]
+        public async Task AKeyOfABinding_IsMadeListedAndTakenAway_ByWhoMaySign()
+        {
+
+            await Started(sub => new JObject(
+                                     new JProperty("issuer",                   sub),
+                                     new JProperty("externalAccountRequired",  true)
+                                 ));
+
+            var registrar  = await Account(User_Id.Parse("registrar13"), "registrar");
+            var operator_  = await Account(User_Id.Parse("operator13"),  "operator");
+
+            #region Made: with a description, without one, and never with one that is no text
+
+            var (status, body) = await OperatorAPI(HttpMethod.Post, "/eab", registrar);
+            Assert.That(status,                                                Is.EqualTo(HttpStatusCode.Created), "no body at all: " + body);
+            var bare = JObject.Parse(body);
+            Assert.That(bare["description"]!.Type,                             Is.EqualTo(JTokenType.Null));
+
+            (status, body) = await OperatorAPI(HttpMethod.Post, "/eab", registrar, """{ "description": "CSMS 13" }""");
+            Assert.That(status,                                                Is.EqualTo(HttpStatusCode.Created), body);
+            var described = JObject.Parse(body);
+            Assert.That(described.Value<String>("description"),                Is.EqualTo("CSMS 13"));
+            Assert.That(pki!.ACMEState.ExternalAccountKey(described.Value<String>("kid")!)!.Description, Is.EqualTo("CSMS 13"));
+
+            (status, body) = await OperatorAPI(HttpMethod.Post, "/eab", registrar, """{ "description": null }""");
+            Assert.That(status,                                                Is.EqualTo(HttpStatusCode.Created), body);
+
+            (status, body) = await OperatorAPI(HttpMethod.Post, "/eab", registrar, """{ "description": 13 }""");
+            Assert.That(status,                                                Is.EqualTo(HttpStatusCode.BadRequest), body);
+
+            Assert.That(pki.ACMEState.ExternalAccountKeys().Count,             Is.EqualTo(3));
+
+            #endregion
+
+            #region Counted while they are not bound
+
+            (status, body) = await OperatorAPI(HttpMethod.Get, "", operator_);
+            Assert.That(JObject.Parse(body).Value<Int32>("externalAccountKeys"), Is.EqualTo(3), body);
+
+            using var bound = NewClient();
+            await bound.CreateAccountAsync(["bound@example.org"], EABKeyId: bare.Value<String>("kid"), EABHMACKey: bare.Value<String>("hmacKey"));
+
+            (status, body) = await OperatorAPI(HttpMethod.Get, "", operator_);
+            Assert.That(JObject.Parse(body).Value<Int32>("externalAccountKeys"), Is.EqualTo(2), "a key bound is counted no more: " + body);
+
+            #endregion
+
+            #region Taken away by who may sign, and then no account is opened with it
+
+            var kid = described.Value<String>("kid")!;
+
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/eab/" + kid,  operator_)).Status,  Is.EqualTo(HttpStatusCode.Forbidden));
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/eab/none",    registrar)).Status,  Is.EqualTo(HttpStatusCode.NotFound));
+            Assert.That(pki.ACMEState.ExternalAccountKey(kid), Is.Not.Null);
+
+            (status, body) = await OperatorAPI(HttpMethod.Delete, "/eab/" + kid, registrar);
+            Assert.That(status,                                       Is.EqualTo(HttpStatusCode.NoContent), body);
+            Assert.That(pki.ACMEState.ExternalAccountKey(kid),        Is.Null);
+            Assert.That((await OperatorAPI(HttpMethod.Get, "/eab", operator_)).Body, Does.Not.Contain(kid));
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/eab/" + kid, registrar)).Status, Is.EqualTo(HttpStatusCode.NotFound), "taken away once");
+
+            using var late = NewClient();
+            var e = await Assert.ThrowsAsync<ACMEException>(() => late.CreateAccountAsync(EABKeyId: kid, EABHMACKey: described.Value<String>("hmacKey")));
+            Assert.That(e!.Problem?.ShortType, Is.EqualTo("unauthorized"));
+
+            #endregion
+
+            // The key of a bound account taken away: the account stays.
+            (status, body) = await OperatorAPI(HttpMethod.Delete, "/eab/" + bare.Value<String>("kid"), registrar);
+            Assert.That(status, Is.EqualTo(HttpStatusCode.NoContent), body);
+            Assert.That(pki.ACMEState.Accounts().Single().Status, Is.EqualTo("valid"));
+
+        }
+
+        #endregion
+
+        #region WhatTheOperatorChangesOfACME_IsWritten_OrNotDone()
+
+        /// <summary>
+        /// Where the state of ACME can not be written - a disk that is full -
+        /// what the operator asked for is not done: it is refused, and the
+        /// accounts and keys stay as they are, in memory as on disk.
+        /// </summary>
+        [Test]
+        public async Task WhatTheOperatorChangesOfACME_IsWritten_OrNotDone()
+        {
+
+            await Started();
+
+            var admin        = await Account(User_Id.Parse("admin14"), "systemadmin");
+            var (_, made)    = await OperatorAPI(HttpMethod.Post, "/eab", admin, """{ "description": "CSMS 14" }""");
+            var kid          = JObject.Parse(made).Value<String>("kid")!;
+
+            using var client = NewClient();
+            await client.CreateAccountAsync(["csms14@example.org"]);
+            var account      = pki!.ACMEState.Accounts().Single();
+
+            // The PKI writes its state beside the file and moves it over it: a
+            // directory of that name fails every write, on Windows as on Linux.
+            var blocker      = Path.Combine(pki.Store.Directory, "acme", "accounts.json.tmp");
+            Directory.CreateDirectory(blocker);
+
+            try
+            {
+
+                var (status, body) = await OperatorAPI(HttpMethod.Delete, "/eab/" + kid, admin);
+                Assert.That(status,                                    Is.EqualTo(HttpStatusCode.InternalServerError), body);
+                Assert.That(pki.ACMEState.ExternalAccountKey(kid),     Is.Not.Null, "the key is not taken away");
+
+                (status, body) = await OperatorAPI(HttpMethod.Delete, "/accounts/" + account.Id, admin);
+                Assert.That(status,                                    Is.EqualTo(HttpStatusCode.InternalServerError), body);
+                Assert.That(pki.ACMEState.Account(account.Id)!.Status, Is.EqualTo("valid"), "the account is not deactivated");
+
+                (status, body) = await OperatorAPI(HttpMethod.Post, "/eab", admin, "{}");
+                Assert.That(status,                                    Is.EqualTo(HttpStatusCode.InternalServerError), body);
+                Assert.That(pki.ACMEState.ExternalAccountKeys().Count, Is.EqualTo(1), "no key is made");
+
+            }
+            finally
+            {
+                Directory.Delete(blocker);
+            }
+
+            // And once it can be written again, it is done.
+            Assert.That((await OperatorAPI(HttpMethod.Delete, "/eab/" + kid, admin)).Status, Is.EqualTo(HttpStatusCode.NoContent));
+            Assert.That(pki.ACMEState.ExternalAccountKey(kid), Is.Null);
+
+        }
+
+        #endregion
+
+        #endregion
+
         #region WhatNoServerKnowsIsAProblemOfACME_NotA500()
 
         /// <summary>
