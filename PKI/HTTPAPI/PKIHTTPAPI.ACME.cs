@@ -347,7 +347,11 @@ namespace cloud.charging.open.PKI
                                        new JProperty("status",           account.Status),
                                        new JProperty("contact",          new JArray(account.Contacts)),
                                        new JProperty("thumbprint",       account.Thumbprint),
-                                       new JProperty("keyType",          account.JWK.Value<String>("kty") == "EC" ? $"EC {account.JWK.Value<String>("crv")}" : "RSA"),
+                                       new JProperty("keyType",          account.JWK.Value<String>("kty") switch {
+                                                                             "EC"  => $"EC {account.JWK.Value<String>("crv")}",
+                                                                             "OKP" => account.JWK.Value<String>("crv"),
+                                                                             _     => "RSA"
+                                                                         }),
                                        new JProperty("createdAt",        account.CreatedAt.ToString("o")),
                                        new JProperty("externalAccount",  account.ExternalAccount),
                                        new JProperty("vouchedForBy",     account.VouchedForBy),

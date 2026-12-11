@@ -25,6 +25,9 @@ using System.Text;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+
 #endregion
 
 namespace cloud.charging.open.PKI.Enrollment
@@ -98,10 +101,11 @@ namespace cloud.charging.open.PKI.Enrollment
 
         /// <summary>
         /// The algorithms of a signature a request may have: of ECDSA on the
-        /// three curves of NIST, RSA with PKCS#1 v1.5 or PSS. Never "none",
-        /// never a MAC (RFC 8555, section 6.2).
+        /// three curves of NIST, RSA with PKCS#1 v1.5 or PSS, and EdDSA of
+        /// Ed25519, which RFC 8555, section 6.2, says a server SHOULD take
+        /// (RFC 8037). Never "none", never a MAC.
         /// </summary>
-        public static readonly IReadOnlyList<String> Algorithms = [ "ES256", "ES384", "ES512", "RS256", "PS256" ];
+        public static readonly IReadOnlyList<String> Algorithms = [ "ES256", "ES384", "ES512", "RS256", "PS256", "EdDSA" ];
 
         /// <summary>
         /// The algorithms of the MAC of an external account binding.
@@ -331,6 +335,24 @@ namespace cloud.charging.open.PKI.Enrollment
 
                 }
 
+                // RFC 8037, section 3.1: PureEdDSA, the signing input signed as
+                // it is, a signature of 64 bytes (RFC 8032, section 5.1.6).
+                case "EdDSA":
+                {
+
+                    var key = Ed25519KeyOf(JWK);
+
+                    if (Signature.Length != Ed25519PrivateKeyParameters.SignatureSize)
+                        return false;
+
+                    var verifier = new Ed25519Signer();
+                    verifier.Init(false, key);
+                    verifier.BlockUpdate(data, 0, data.Length);
+
+                    return verifier.VerifySignature(Signature);
+
+                }
+
                 default:
                     return false;
 
@@ -378,7 +400,9 @@ namespace cloud.charging.open.PKI.Enrollment
             var canonical = kty switch {
                                 "EC"  => $"{{\"crv\":{Quoted(JWK, "crv")},\"kty\":\"EC\",\"x\":{Quoted(JWK, "x")},\"y\":{Quoted(JWK, "y")}}}",
                                 "RSA" => $"{{\"e\":{Quoted(JWK, "e")},\"kty\":\"RSA\",\"n\":{Quoted(JWK, "n")}}}",
-                                _     => throw new ACMEProblem(400, "badPublicKey", $"A key of the type '{kty}' is none this server takes: EC and RSA.")
+                                // RFC 8037, section 2: "crv", "kty" and "x".
+                                "OKP" => $"{{\"crv\":{Quoted(JWK, "crv")},\"kty\":\"OKP\",\"x\":{Quoted(JWK, "x")}}}",
+                                _     => throw new ACMEProblem(400, "badPublicKey", $"A key of the type '{kty}' is none this server takes: EC, RSA and OKP.")
                             };
 
             return Base64Url.EncodeToString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical)));
@@ -412,8 +436,12 @@ namespace cloud.charging.open.PKI.Enrollment
                     using (RSAKeyOf(JWK)) { }
                     break;
 
+                case "OKP":
+                    Ed25519KeyOf(JWK);
+                    break;
+
                 default:
-                    throw new ACMEProblem(400, "badPublicKey", "A key of ACME is of EC or of RSA.");
+                    throw new ACMEProblem(400, "badPublicKey", "A key of ACME is of EC, of RSA or of OKP (Ed25519).");
 
             }
         }
@@ -448,6 +476,12 @@ namespace cloud.charging.open.PKI.Enrollment
                             spki = key.ExportSubjectPublicKeyInfo();
                         break;
 
+                    // RFC 8410, section 4: SEQUENCE { SEQUENCE { id-Ed25519 },
+                    // BIT STRING of the 32 bytes of the key }.
+                    case "OKP":
+                        spki = [ .. Ed25519SPKIPrefix, .. Ed25519KeyOf(JWK).GetEncoded() ];
+                        break;
+
                     default:
                         return false;
 
@@ -468,11 +502,29 @@ namespace cloud.charging.open.PKI.Enrollment
         #region (static) JWKOf(PublicKey)
 
         /// <summary>
-        /// The JWK of a public key of EC or RSA - to tell whether the key of a
-        /// CSR is the key of the account, which RFC 8555, section 11.1, forbids.
+        /// The JWK of a public key of EC, RSA or Ed25519 - to tell whether the
+        /// key of a CSR is the key of the account, which RFC 8555, section
+        /// 11.1, forbids.
         /// </summary>
         public static JObject? JWKOf(PublicKey PublicKey)
         {
+
+            // RFC 8410, section 3: id-Ed25519, the key the 32 bytes of the
+            // BIT STRING.
+            if (PublicKey.Oid.Value == Ed25519OID)
+            {
+
+                var x = PublicKey.EncodedKeyValue.RawData;
+
+                return x.Length == Ed25519PublicKeyParameters.KeySize
+                           ? new JObject(
+                                 new JProperty("crv", "Ed25519"),
+                                 new JProperty("kty", "OKP"),
+                                 new JProperty("x",   Base64Url.EncodeToString(x))
+                             )
+                           : null;
+
+            }
 
             if (PublicKey.GetECDsaPublicKey() is ECDsa ec)
             {
@@ -589,6 +641,54 @@ namespace cloud.charging.open.PKI.Enrollment
             => JSON[Member] is JValue { Type: JTokenType.String, Value: String text }
                    ? text
                    : null;
+
+        #endregion
+
+        #region (private static) Ed25519KeyOf(JWK)
+
+        /// <summary>The object identifier of Ed25519 (RFC 8410, section 3).</summary>
+        private const String Ed25519OID = "1.3.101.112";
+
+        /// <summary>
+        /// What a SubjectPublicKeyInfo of Ed25519 has before the 32 bytes of
+        /// its key (RFC 8410, section 4).
+        /// </summary>
+        private static readonly Byte[] Ed25519SPKIPrefix = [ 0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00 ];
+
+        /// <summary>
+        /// The public key of a JWK of Ed25519 (RFC 8037, section 2): "kty"
+        /// "OKP", "crv" "Ed25519" - Ed448 this server does not take, as RFC
+        /// 8555 asks for Ed25519 alone - and "x" of 32 bytes, a point of the
+        /// curve.
+        /// </summary>
+        private static Ed25519PublicKeyParameters Ed25519KeyOf(JObject JWK)
+        {
+
+            if (StringOf(JWK, "kty") != "OKP")
+                throw new ACMEProblem(400, "badPublicKey", "EdDSA is signed with a key of OKP.");
+
+            var crv = StringOf(JWK, "crv");
+
+            if (crv != "Ed25519")
+                throw new ACMEProblem(400, "badPublicKey", $"'{crv}' is no curve of EdDSA this server takes: Ed25519.");
+
+            try
+            {
+
+                var x = Base64UrlDecode(StringOf(JWK, "x") ?? "");
+
+                if (x.Length != Ed25519PublicKeyParameters.KeySize)
+                    throw new ACMEProblem(400, "badPublicKey", $"A key of Ed25519 is {Ed25519PublicKeyParameters.KeySize} bytes, not {x.Length}.");
+
+                return new Ed25519PublicKeyParameters(x, 0);
+
+            }
+            catch (Exception e) when (e is FormatException or ArgumentException)
+            {
+                throw new ACMEProblem(400, "badPublicKey", "The key is no point of Ed25519.");
+            }
+
+        }
 
         #endregion
 

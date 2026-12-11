@@ -27,6 +27,9 @@ using Newtonsoft.Json.Linq;
 
 using NUnit.Framework;
 
+using Org.BouncyCastle.Crypto.Parameters;
+using Org.BouncyCastle.Crypto.Signers;
+
 using cloud.charging.open.PKI.Enrollment;
 
 #endregion
@@ -355,6 +358,122 @@ namespace cloud.charging.open.PKI.Tests
 
             var headerWithNUL = B64(NewAccountHeader().ToString(Formatting.None).Replace(",", ",\0"));
             Assert.That(ParsedAs(BodyOf(headerWithNUL, B64("{}"), Signature64)), Is.EqualTo("malformed"), "a NUL in the protected header");
+
+        }
+
+        #endregion
+
+
+        #region EdDSA (T-S9 of the PKIConformanceTests)
+
+        // RFC 8037, Appendix A: the example key of Ed25519, its thumbprint.
+        private const String RFC8037_D          = "nWGxne_9WmC6hEr0kuwsxERJxWl7MmkZcDusAxyuf2A";
+        private const String RFC8037_X          = "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo";
+        private const String RFC8037_Thumbprint = "kPrK_qmxVWaYVA9wwBF6Iuo3vVzz7TxHCTwXBygrS4k";
+
+        private static JObject Ed25519JWK(String X, String Crv = "Ed25519")
+
+            => new (
+                   new JProperty("kty", "OKP"),
+                   new JProperty("crv", Crv),
+                   new JProperty("x",   X)
+               );
+
+        /// <summary>
+        /// A request of new-account signed by the example key of RFC 8037 -
+        /// or, signed right but sent with another signature, as given.
+        /// </summary>
+        private static ACMEJWS EdDSARequest(Func<Byte[], Byte[]>? Spoil = null)
+        {
+
+            var header    = new JObject(
+                                new JProperty("alg",   "EdDSA"),
+                                new JProperty("jwk",   Ed25519JWK(RFC8037_X)),
+                                new JProperty("nonce", "n"),
+                                new JProperty("url",   "https://example.org/acme/new-account")
+                            );
+
+            var protected_ = B64(header.ToString(Formatting.None));
+            var payload    = B64("""{"termsOfServiceAgreed":true}""");
+            var input      = Encoding.ASCII.GetBytes($"{protected_}.{payload}");
+
+            var signer     = new Ed25519Signer();
+            signer.Init(true, new Ed25519PrivateKeyParameters(Base64Url.DecodeFromChars(RFC8037_D), 0));
+            signer.BlockUpdate(input, 0, input.Length);
+
+            var signature  = signer.GenerateSignature();
+
+            return ACMEJWS.Parse(BodyOf(protected_, payload, Base64Url.EncodeToString(Spoil?.Invoke(signature) ?? signature)));
+
+        }
+
+        /// <summary>
+        /// RFC 8555, section 6.2: a server SHOULD take EdDSA of Ed25519 (RFC
+        /// 8037) - a request signed by the example key of RFC 8037 holds by
+        /// its "jwk", and one of another signature does not; and EdDSA is
+        /// among the algorithms of badSignatureAlgorithm.
+        /// </summary>
+        [Test]
+        public void A_Request_Of_EdDSA_Holds_By_Its_Key_Of_Ed25519()
+        {
+
+            var request = EdDSARequest();
+
+            Assert.Multiple(() => {
+                Assert.That(ACMEJWS.Algorithms,                                                    Does.Contain("EdDSA"));
+                Assert.That(TypeOf(() => ACMEJWS.Check(request.JWK!)),                             Is.EqualTo("no problem"));
+                Assert.That(request.SignedBy(request.JWK!),                                        Is.True,  "signed by its key");
+                Assert.That(EdDSARequest(signature => { signature[5] ^= 0x01; return signature; }).SignedBy(request.JWK!),
+                                                                                                   Is.False, "a signature spoilt");
+                Assert.That(EdDSARequest(signature => signature[..63]).SignedBy(request.JWK!),     Is.False, "a signature of 63 bytes");
+                Assert.That(TypeOf(() => request.SignedBy(P256JWK())),                             Is.EqualTo("badPublicKey"), "EdDSA by a key of EC");
+            });
+
+        }
+
+        /// <summary>
+        /// RFC 8037, section 2, and Appendix A.3: the thumbprint of a JWK of
+        /// Ed25519 is of "crv", "kty" and "x" - and the key of a CSR of
+        /// Ed25519 has the same (RFC 8410), so that it is told from the
+        /// account's (RFC 8555, section 11.1).
+        /// </summary>
+        [Test]
+        public void The_Thumbprint_Of_A_Key_Of_Ed25519_Is_That_Of_RFC_8037()
+        {
+
+            var publicKey = new System.Security.Cryptography.X509Certificates.PublicKey(
+                                new Oid("1.3.101.112"),
+                                new AsnEncodedData([]),
+                                new AsnEncodedData(Base64Url.DecodeFromChars(RFC8037_X)));
+
+            Assert.Multiple(() => {
+                Assert.That(ACMEJWS.Thumbprint(Ed25519JWK(RFC8037_X)),            Is.EqualTo(RFC8037_Thumbprint));
+                Assert.That(ACMEJWS.JWKOf(publicKey) is JObject jwk ? ACMEJWS.Thumbprint(jwk) : null,
+                                                                                  Is.EqualTo(RFC8037_Thumbprint));
+            });
+
+        }
+
+        /// <summary>
+        /// A key of OKP this server does not take is badPublicKey, never a
+        /// 500: Ed448 (RFC 8555 asks for Ed25519 alone), an "x" of other than
+        /// 32 bytes, and 32 bytes that are no point of the curve.
+        /// </summary>
+        [Test]
+        public void A_Key_Of_OKP_That_Is_No_Key_Of_Ed25519_Is_badPublicKey()
+        {
+
+            // A y of 2^255 - 1, beyond p = 2^255 - 19: no encoding of a point
+            // (RFC 8032, section 5.1.3, step 1).
+            var noPoint = Enumerable.Repeat((Byte) 0xFF, 31).Append((Byte) 0x7F).ToArray();
+
+            Assert.Multiple(() => {
+                Assert.That(TypeOf(() => ACMEJWS.Check(Ed25519JWK(RFC8037_X, "Ed448"))),                                       Is.EqualTo("badPublicKey"), "Ed448");
+                Assert.That(TypeOf(() => ACMEJWS.Check(Ed25519JWK(RFC8037_X, "X25519"))),                                      Is.EqualTo("badPublicKey"), "X25519");
+                Assert.That(TypeOf(() => ACMEJWS.Check(Ed25519JWK(RFC8037_X[..^2]))),                                          Is.EqualTo("badPublicKey"), "fewer than 32 bytes");
+                Assert.That(TypeOf(() => ACMEJWS.Check(Ed25519JWK(Base64Url.EncodeToString(noPoint)))),                        Is.EqualTo("badPublicKey"), "no point");
+                Assert.That(TypeOf(() => ACMEJWS.Check(new JObject(new JProperty("kty", "OKP"), new JProperty("crv", "Ed25519")))), Is.EqualTo("badPublicKey"), "no x");
+            });
 
         }
 
