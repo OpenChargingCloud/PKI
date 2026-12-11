@@ -230,26 +230,8 @@ namespace cloud.charging.open.PKI
         /// </summary>
         private String? ProblemOf(String  IssuerId,
                                   String  Protocol = "EST")
-        {
 
-            var ca = PKI.Store.Get(IssuerId);
-
-            if (ca is null || !ca.Profile.IsCA())
-                return "It is no CA of this PKI.";
-
-            if (!ca.HasPrivateKey)
-                return "Its private key is not in this PKI.";
-
-            if (ca.KeyEncrypted)
-                return $"Its private key has a password, and {Protocol} signs without anybody there to give it.";
-
-            var status = ca.StatusAt(PKI.TimeProvider.GetUtcNow());
-
-            return status == "valid"
-                       ? null
-                       : $"It is {status}.";
-
-        }
+            => PKI.WhyNoUnattendedSigning(IssuerId, Protocol);
 
         #endregion
 

@@ -24,6 +24,7 @@ using Newtonsoft.Json.Linq;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 using org.GraphDefined.Vanaheimr.Hermod.HTTP;
+using org.GraphDefined.Vanaheimr.Hermod.ACME.Server;
 using org.GraphDefined.Vanaheimr.Norn.NTS;
 
 using cloud.charging.open.protocols.WWCP.Node;
@@ -170,10 +171,17 @@ namespace cloud.charging.open.PKI
         public ESTSettings EST    { get; private set; } = ESTSettings.None;
 
         /// <summary>
+        /// The ACME server at "/acme/directory": Hermod's, signing with the CAs
+        /// of this PKI (<see cref="PKIACMEIssuer"/>).
+        /// </summary>
+        public ACMEServer          ACMEServer     { get; }
+
+        /// <summary>
         /// What the ACME server at "/acme/directory" signs - see
         /// <see cref="ACMESettings"/>.
         /// </summary>
-        public ACMESettings   ACME           { get; private set; } = ACMESettings.None;
+        public ACMEServerSettings  ACME
+            => ACMEServer.Settings;
 
         /// <summary>
         /// The accounts of the ACME server, and its orders.
@@ -366,7 +374,14 @@ namespace cloud.charging.open.PKI
             #region What ACME signs, and for whom
 
             this.ACMEState      = new ACMEState(Path.Combine(Store.Directory, "acme", "accounts.json"), this.TimeProvider);
-            this.ACMEValidator  = new ACMEValidator(this.DNSClient);
+            this.ACMEValidator  = new ACMEValidator(this.DNSClient, ACMEUserAgent);
+            this.ACMEServer     = new ACMEServer(new PKIACMEIssuer(this),
+                                                 ACMEState,
+                                                 ACMEValidator,
+                                                 Path:     PKIHTTPAPI.ACMEPath,
+                                                 Root:     request => $"{(ReachedOverHTTPS(request) ? "https" : "http")}://{ProxyHostOf(request) ?? request.Host.ToString()}",
+                                                 Website:  WebInterfaceURL.ToString(),
+                                                 Logger:   LogOfACME);
 
             if (ACMEState.LoadError is String acmeLoadError)
                 this.Log.Error($"PKI: {acmeLoadError} - ACME opens no account and signs nothing for the accounts it had until it is repaired.", "pki", "acme");
@@ -376,7 +391,7 @@ namespace cloud.charging.open.PKI
                 if (ACMESettings.TryParse(acmeSection["acme"], out var acme, out var acmeError) &&
                     TryACMEBelow(acme, out acmeError))
                 {
-                    ACME = acme;
+                    ACMEServer.Settings = acme;
                 }
                 else
                     this.Log.Warning($"PKI: the \"acme\" of the \"{ConfigSection}\" section of '{this.ConfigFile.Path}' was passed over, and ACME signs nothing: {acmeError}", "pki", "acme", "configuration");
@@ -651,7 +666,7 @@ namespace cloud.charging.open.PKI
         /// a password, or is not here, is taken, and signs nothing over ACME
         /// until that changes - which the JSON API says beside it.
         /// </remarks>
-        public Boolean TrySetACME(ACMESettings                      Settings,
+        public Boolean TrySetACME(ACMEServerSettings                Settings,
                                   [NotNullWhen(false)] out String?  Error)
         {
 
@@ -661,7 +676,7 @@ namespace cloud.charging.open.PKI
             if (!ConfigFile.TryMergeSection(ConfigSection, new JObject(new JProperty("acme", Settings.ToJSON())), out Error))
                 return false;
 
-            ACME = Settings;
+            ACMEServer.Settings = Settings;
             return true;
 
         }
@@ -670,20 +685,20 @@ namespace cloud.charging.open.PKI
         /// Whether every CA the settings name is one of this PKI ACME may sign
         /// with: a CA of X.509.
         /// </summary>
-        private Boolean TryACMEBelow(ACMESettings                      Settings,
+        private Boolean TryACMEBelow(ACMEServerSettings                Settings,
                                      [NotNullWhen(false)] out String?  Error)
         {
 
             foreach (var (where, profile) in new[] { ("by default", Settings.Default) }.
-                                                 Concat(Settings.Profiles.Select(named => ($"as the profile '{named.Key}'", (ACMEProfile?) named.Value))))
+                                                 Concat(Settings.Profiles.Select(named => ($"as the profile '{named.Key}'", (ACMEServerProfile?) named.Value))))
             {
 
                 if (profile is null)
                     continue;
 
-                if (Store.Get(profile.IssuerId) is not IssuedCertificate ca || !ca.Profile.IsCA())
+                if (Store.Get(profile.Issuer) is not IssuedCertificate ca || !ca.Profile.IsCA())
                 {
-                    Error = $"There is no CA '{profile.IssuerId}' in this PKI to sign over ACME {where}.";
+                    Error = $"There is no CA '{profile.Issuer}' in this PKI to sign over ACME {where}.";
                     return false;
                 }
 
@@ -707,6 +722,63 @@ namespace cloud.charging.open.PKI
         public String ACMEDirectoryAt()
 
             => new Uri(WebInterfaceURL.ToString()).GetLeftPart(UriPartial.Authority) + PKIHTTPAPI.ACMEPath + "/directory";
+
+        /// <summary>
+        /// How the validator of ACME introduces itself to the servers it asks
+        /// for the challenges.
+        /// </summary>
+        public const String ACMEUserAgent = "OpenChargingCloud-PKI-ACME/1.0";
+
+        /// <summary>
+        /// A line of the ACME server's log, in the PKI's log.
+        /// </summary>
+        private void LogOfACME(ACMEServerLogLevel  Level,
+                               String              Message,
+                               String[]            Tags)
+        {
+
+            String[] tags = [ "pki", .. Tags ];
+
+            switch (Level)
+            {
+                case ACMEServerLogLevel.Error:    Log.Error  (Message, tags); break;
+                case ACMEServerLogLevel.Warning:  Log.Warning(Message, tags); break;
+                case ACMEServerLogLevel.Notice:   Log.Notice (Message, tags); break;
+                default:                          Log.Info   (Message, tags); break;
+            }
+
+        }
+
+        #endregion
+
+        #region WhyNoUnattendedSigning(IssuerId, Protocol)
+
+        /// <summary>
+        /// Why the given CA signs nothing over EST or ACME - which sign without
+        /// anybody there to give a password - or null where it does.
+        /// </summary>
+        public String? WhyNoUnattendedSigning(String  IssuerId,
+                                              String  Protocol)
+        {
+
+            var ca = Store.Get(IssuerId);
+
+            if (ca is null || !ca.Profile.IsCA())
+                return "It is no CA of this PKI.";
+
+            if (!ca.HasPrivateKey)
+                return "Its private key is not in this PKI.";
+
+            if (ca.KeyEncrypted)
+                return $"Its private key has a password, and {Protocol} signs without anybody there to give it.";
+
+            var status = ca.StatusAt(TimeProvider.GetUtcNow());
+
+            return status == "valid"
+                       ? null
+                       : $"It is {status}.";
+
+        }
 
         #endregion
 

@@ -27,7 +27,7 @@ using NUnit.Framework;
 using org.GraphDefined.Vanaheimr.Hermod;
 using org.GraphDefined.Vanaheimr.Hermod.DNS;
 
-using cloud.charging.open.PKI.Enrollment;
+using org.GraphDefined.Vanaheimr.Hermod.ACME.Server;
 
 #endregion
 

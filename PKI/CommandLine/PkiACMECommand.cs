@@ -24,6 +24,8 @@ using org.GraphDefined.Vanaheimr.Illias;
 
 using cloud.charging.open.protocols.WWCP.Node.Web;
 
+using org.GraphDefined.Vanaheimr.Hermod.ACME.Server;
+
 using cloud.charging.open.PKI.Issuance;
 using cloud.charging.open.PKI.Enrollment;
 
@@ -110,12 +112,12 @@ namespace cloud.charging.open.PKI.CommandLine
             if (!acme.Enabled)
                 return [ $"ACME at {pki.ACMEDirectoryAt()} signs nothing: no CA is named for it." ];
 
-            String Signs(ACMEProfile profile)
+            String Signs(ACMEServerProfile profile)
 
-                => pki.Store.Get(profile.IssuerId) is { } ca
-                       ? $"a {profile.Profile.InWords()} of {profile.ValidDays} days below '{ca.CommonName}' ({ca.Id[..16]})" +
+                => pki.Store.Get(profile.Issuer) is { } ca
+                       ? $"a {pki.ACMEServer.Issuer.InWords(profile)} of {profile.ValidDays} days below '{ca.CommonName}' ({ca.Id[..16]})" +
                          (ca.KeyEncrypted ? " - whose key has a password, so that it signs nothing" : "")
-                       : $"a {profile.Profile.InWords()} of {profile.ValidDays} days below {profile.IssuerId[..Math.Min(16, profile.IssuerId.Length)]}, which is not in this PKI";
+                       : $"a {pki.ACMEServer.Issuer.InWords(profile)} of {profile.ValidDays} days below {profile.Issuer[..Math.Min(16, profile.Issuer.Length)]}, which is not in this PKI";
 
             const String ByDefault = "by default";
 

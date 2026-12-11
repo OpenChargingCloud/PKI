@@ -42,12 +42,12 @@ using cloud.charging.open.protocols.WWCP.Node.TestKit;
 using cloud.charging.open.PKI.Issuance;
 
 using ACMESettings = cloud.charging.open.PKI.Enrollment.ACMESettings;
-using ACMEProfile  = cloud.charging.open.PKI.Enrollment.ACMEProfile;
+using ACMEProfile  = org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMEServerProfile;
 using CAA          = org.GraphDefined.Vanaheimr.Hermod.DNS.CAA;
-using PKIIdentifier = cloud.charging.open.PKI.Enrollment.ACMEIdentifier;
-using ACMERateLimit = cloud.charging.open.PKI.Enrollment.ACMERateLimit;
-using ACMEState     = cloud.charging.open.PKI.Enrollment.ACMEState;
-using ACMEAccount   = cloud.charging.open.PKI.Enrollment.ACMEAccount;
+using PKIIdentifier = org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMEIdentifier;
+using ACMERateLimit = org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMERateLimit;
+using ACMEState     = org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMEState;
+using ACMEAccount   = org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMEAccount;
 
 #endregion
 
@@ -296,9 +296,9 @@ namespace cloud.charging.open.PKI.Tests
 
             Assert.Multiple(() => {
 
-                Assert.That(again!.Default,                    Is.EqualTo(new ACMEProfile(issuer, CertificateProfile.Server, 30)));
-                Assert.That(again.For("shortlived"),           Is.EqualTo(new ACMEProfile(issuer, CertificateProfile.Server, 7, "A week.")));
-                Assert.That(again.For("client")!.Profile,      Is.EqualTo(CertificateProfile.Client));
+                Assert.That(again!.Default,                    Is.EqualTo(new ACMEProfile(issuer, "server", 30)));
+                Assert.That(again.For("shortlived"),           Is.EqualTo(new ACMEProfile(issuer, "server", 7, "A week.")));
+                Assert.That(again.For("client")!.Profile,      Is.EqualTo("client"));
                 Assert.That(again.For("client")!.ValidDays,    Is.EqualTo(ACMESettings.DefaultValidDays));
                 Assert.That(again.For("nothing"),              Is.Null);
                 Assert.That(again.ExternalAccountRequired,     Is.True);
@@ -1712,7 +1712,7 @@ namespace cloud.charging.open.PKI.Tests
             using var http  = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
             var       url   = pki!.ACMEDirectoryAt().Replace("/directory", "/new-account");
 
-            JObject Binding(Enrollment.ACMEExternalAccountKey Key, String JWK)
+            JObject Binding(org.GraphDefined.Vanaheimr.Hermod.ACME.Server.ACMEExternalAccountKey Key, String JWK)
             {
                 var protected_ = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(new JObject(new JProperty("alg", "HS256"), new JProperty("kid", Key.KeyId), new JProperty("url", url)).ToString(Formatting.None)));
                 var payload    = Base64Url.EncodeToString(Encoding.UTF8.GetBytes(JWK));

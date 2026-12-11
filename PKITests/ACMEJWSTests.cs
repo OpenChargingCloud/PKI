@@ -30,7 +30,7 @@ using NUnit.Framework;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Crypto.Signers;
 
-using cloud.charging.open.PKI.Enrollment;
+using org.GraphDefined.Vanaheimr.Hermod.ACME.Server;
 
 #endregion
 
