@@ -413,8 +413,9 @@ namespace cloud.charging.open.PKI
                 return Task.FromResult(errorResponse);
 
             if (!TryReadV2G         (json,                        out var v2g,          out var error) ||
+                !TryReadV2GVersion  (json,                        out var v2gVersion,   out error)     ||
                 !SubjectName.TryParse(json["subject"],            out var subject,      out error)     ||
-                !TryReadKeyAlgorithm(json, KeyFor(v2g, KeyAlgorithm.ECC_P384), out var keyAlgorithm, out error) ||
+                !TryReadKeyAlgorithm(json, KeyFor(v2g, v2gVersion, null, KeyAlgorithm.ECC_P384), out var keyAlgorithm, out error) ||
                 !TryReadInt32       (json, "validDays",  3650,    out var validDays,    out error)     ||
                 !TryReadOptional    (json, "pathLength",          out var pathLength,   out error)     ||
                 !TryReadPassword    (json, "keyPassword",         out var keyPassword,  out error))
@@ -423,7 +424,7 @@ namespace cloud.charging.open.PKI
             }
 
             if (!PKI.Store.TryCreateRootCA(subject, keyAlgorithm, validDays.Value, pathLength, keyPassword, user.Id.ToString(),
-                                           out var certificate, out error, out var notSaved, v2g))
+                                           out var certificate, out error, out var notSaved, v2g, v2gVersion))
             {
                 return Task.FromResult(NotChanged(Request, HTTPStatusCode.BadRequest, error, notSaved));
             }
@@ -454,8 +455,9 @@ namespace cloud.charging.open.PKI
 
             if (!TryReadIssuer      (json,                        out var issuer,       out var error) ||
                 !TryReadV2G         (json,                        out var v2g,          out error)     ||
+                !TryReadV2GVersion  (json,                        out var v2gVersion,   out error)     ||
                 !SubjectName.TryParse(json["subject"],            out var subject,      out error)     ||
-                !TryReadKeyAlgorithm(json, KeyFor(v2g, KeyAlgorithm.ECC_P384), out var keyAlgorithm, out error) ||
+                !TryReadKeyAlgorithm(json, KeyFor(v2g, v2gVersion, PKI.Store.Get(issuer), KeyAlgorithm.ECC_P384), out var keyAlgorithm, out error) ||
                 !TryReadInt32       (json, "validDays",  1825,    out var validDays,    out error)     ||
                 !TryReadOptional    (json, "pathLength",          out var pathLength,   out error)     ||
                 !TryReadPassword    (json, "issuerKeyPassword",   out var issuerKey,    out error)     ||
@@ -465,7 +467,7 @@ namespace cloud.charging.open.PKI
             }
 
             if (!PKI.Store.TryIssue(issuer, issuerKey, CertificateProfile.SubCA, subject, keyAlgorithm, validDays.Value, [], pathLength, keyPassword, user.Id.ToString(),
-                                    out var certificate, out error, out var notSaved, v2g))
+                                    out var certificate, out error, out var notSaved, v2g, v2gVersion))
             {
                 return Task.FromResult(NotChanged(Request, HTTPStatusCode.BadRequest, error, notSaved));
             }
@@ -499,9 +501,10 @@ namespace cloud.charging.open.PKI
 
             if (!TryReadIssuer      (json,                        out var issuer,       out var error) ||
                 !TryReadV2G         (json,                        out var v2g,          out error)     ||
+                !TryReadV2GVersion  (json,                        out var v2gVersion,   out error)     ||
                 !TryReadLeafProfile (json, v2g,                   out var profile,      out error)     ||
                 !SubjectName.TryParse(json["subject"],            out var subject,      out error)     ||
-                !TryReadKeyAlgorithm(json, KeyAlgorithm.ECC_P256, out var keyAlgorithm, out error)     ||
+                !TryReadKeyAlgorithm(json, KeyFor(v2g, v2gVersion, PKI.Store.Get(issuer), KeyAlgorithm.ECC_P256), out var keyAlgorithm, out error) ||
                 !TryReadInt32       (json, "validDays",  365,     out var validDays,    out error)     ||
                 !AlternativeNames.TryParse(json["subjectAlternativeNames"], out var names, out error) ||
                 !TryReadPassword    (json, "issuerKeyPassword",   out var issuerKey,    out error)     ||
@@ -511,7 +514,7 @@ namespace cloud.charging.open.PKI
             }
 
             if (!PKI.Store.TryIssue(issuer, issuerKey, profile, subject, keyAlgorithm, validDays.Value, names, null, keyPassword, user.Id.ToString(),
-                                    out var certificate, out error, out var notSaved, v2g))
+                                    out var certificate, out error, out var notSaved, v2g, v2gVersion))
             {
                 return Task.FromResult(NotChanged(Request, HTTPStatusCode.BadRequest, error, notSaved));
             }
@@ -545,8 +548,11 @@ namespace cloud.charging.open.PKI
             if (!TryParseJSONObject(Request, out var json, out var errorResponse))
                 return Task.FromResult(errorResponse);
 
-            if (!TryReadV2G(json, out var v2g, out var v2gError))
-                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, v2gError));
+            if (!TryReadV2G       (json, out var v2g,        out var v2gError) ||
+                !TryReadV2GVersion(json, out var v2gVersion, out v2gError))
+            {
+                return Task.FromResult(ErrorJSON(Request, HTTPStatusCode.BadRequest, v2gError!));
+            }
 
             if (!CertificateProfileExtensions.TryParse(json.Value<String>("profile") ?? (v2g is V2GDomain domain ? ISO15118.LeafProfileOf(domain).AsText() : "client"), out var profile) ||
                 profile == CertificateProfile.RootCA)
@@ -574,7 +580,7 @@ namespace cloud.charging.open.PKI
             if (!PKI.Store.TryIssueFromCSR(issuer, issuerKey, profile.Value, json.Value<String>("csr")!, validDays.Value, names,
                                            json.Value<Boolean?>("takeSubjectAlternativeNames") ?? true,
                                            pathLength, user.Id.ToString(),
-                                           out var certificate, out error, out var notSaved, v2g))
+                                           out var certificate, out error, out var notSaved, v2g, v2gVersion))
             {
                 return Task.FromResult(NotChanged(Request, HTTPStatusCode.BadRequest, error, notSaved));
             }
@@ -701,7 +707,8 @@ namespace cloud.charging.open.PKI
                                                                    new JProperty("id",          one.Id),
                                                                    new JProperty("commonName",  one.CommonName),
                                                                    new JProperty("profile",     one.Profile.AsText()),
-                                                                   new JProperty("v2g",         one.V2G?.AsText())
+                                                                   new JProperty("v2g",         one.V2G?.AsText()),
+                                                                   new JProperty("v2gVersion",  one.V2GVersion?.AsText())
                                                                )))));
             json.Add(new JProperty("issuedCount",  PKI.Store.IssuedBy(Certificate.Id).Count));
             json.Add(new JProperty("belowCount",   Below(Certificate.Id).Count));
@@ -819,12 +826,62 @@ namespace cloud.charging.open.PKI
         }
 
         /// <summary>
-        /// The key a certificate is made with where none is asked for: the one
-        /// of ISO 15118 for a certificate of it, the given one otherwise.
+        /// "v2gVersion": the edition of ISO 15118 ("15118-2" or "15118-20") -
+        /// left out, null or empty to inherit from the issuer or infer from the key.
         /// </summary>
-        private static KeyAlgorithm KeyFor(V2GDomain? V2G, KeyAlgorithm Otherwise)
+        private static Boolean TryReadV2GVersion(JObject                           JSON,
+                                                 out ISO15118Version?              Version,
+                                                 [NotNullWhen(false)] out String?  Error)
+        {
 
-            => V2G is null ? Otherwise : ISO15118.KeyAlgorithm;
+            Version  = null;
+            Error    = null;
+
+            var token = JSON["v2gVersion"];
+
+            if (token is null || token.Type == JTokenType.Null || (token.Type == JTokenType.String && String.IsNullOrWhiteSpace(token.Value<String>())))
+                return true;
+
+            if (token.Type == JTokenType.String && ISO15118.TryParseVersion(token.Value<String>(), out Version))
+                return true;
+
+            Error = "'v2gVersion' is '15118-2' or '15118-20' - or none.";
+            return false;
+
+        }
+
+        /// <summary>
+        /// The key a certificate is made with where none is asked for: for
+        /// ISO 15118-2, secp256r1; for ISO 15118-20, the issuer's key when it
+        /// is one of secp521r1/Ed448 or secp521r1 otherwise; the given default
+        /// for plain X.509.
+        /// </summary>
+        private static KeyAlgorithm KeyFor(V2GDomain?          V2G,
+                                           ISO15118Version?    V2GVersion,
+                                           IssuedCertificate?  Issuer,
+                                           KeyAlgorithm        Otherwise)
+        {
+
+            if (V2G is null)
+                return Otherwise;
+
+            var version = V2GVersion ?? Issuer?.V2GVersion ?? ISO15118Version.V2;
+
+            if (version == ISO15118Version.V20)
+            {
+                if (Issuer is not null &&
+                    KeyAlgorithm.TryParse(Issuer.KeyAlgorithm, out var issuerAlg) &&
+                    ISO15118.IsKeyAllowed(ISO15118Version.V20, issuerAlg))
+                {
+                    return issuerAlg;
+                }
+
+                return KeyAlgorithm.ECC_P521;
+            }
+
+            return ISO15118.KeyAlgorithm;
+
+        }
 
         private static Boolean TryReadKeyAlgorithm(JObject                                 JSON,
                                                    KeyAlgorithm                            Default,

@@ -22,6 +22,8 @@ using System.Formats.Asn1;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 
+using cloud.charging.open.PKI.Issuance;
+
 #endregion
 
 namespace cloud.charging.open.PKI.Revocation
@@ -109,6 +111,9 @@ namespace cloud.charging.open.PKI.Revocation
             if (SignedData is null || Signature is null || SignatureAlgorithm is null)
                 return false;
 
+            if (SignatureAlgorithm == KeyAlgorithm.Ed448OID)
+                return BouncyCrypto.VerifyEd448(Signer, SignedData, Signature);
+
             var hash = OCSP.HashOfSignature(SignatureAlgorithm);
 
             if (hash is null)
@@ -173,6 +178,13 @@ namespace cloud.charging.open.PKI.Revocation
         /// client sends, and the three of SHA-2.
         /// </summary>
         public static readonly IReadOnlyList<String> HashAlgorithms = [ SHA1OID, SHA256OID, SHA384OID, SHA512OID ];
+
+        /// <summary>
+        /// How many certificates one OCSP request may ask about at most:
+        /// RFC 5019 sends one, and bounding the list keeps a single public
+        /// request from forcing unbounded lookups and response growth.
+        /// </summary>
+        public const Int32 MaxCertificatesPerRequest = 16;
 
         private static readonly Asn1Tag Context0           = new (TagClass.ContextSpecific, 0);
         private static readonly Asn1Tag Context1           = new (TagClass.ContextSpecific, 1);
@@ -270,6 +282,12 @@ namespace cloud.charging.open.PKI.Revocation
 
                 while (requestList.HasData)
                 {
+
+                    if (certificates.Count >= MaxCertificatesPerRequest)
+                    {
+                        Error = $"An OCSP request asks about {MaxCertificatesPerRequest} certificates at most.";
+                        return false;
+                    }
 
                     var request    = requestList.ReadSequence();
                     var encoded    = request.PeekEncodedValue().ToArray();
@@ -373,7 +391,7 @@ namespace cloud.charging.open.PKI.Revocation
 
         #endregion
 
-        #region Response(Responses, Nonce, Responder, Key, ProducedAt)
+        #region Response(Responses, Nonce, Responder, Key, Hash, ProducedAt)
 
         /// <summary>
         /// A successful response: what the responder says of each certificate,
@@ -385,6 +403,33 @@ namespace cloud.charging.open.PKI.Revocation
                                       X509Certificate2                   Responder,
                                       AsymmetricAlgorithm                Key,
                                       HashAlgorithmName                  Hash,
+                                      DateTimeOffset                     ProducedAt)
+        {
+
+            var generator = Key switch {
+                                ECDsa  ecdsa  => X509SignatureGenerator.CreateForECDsa(ecdsa),
+                                RSA    rsa    => X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pkcs1),
+                                _             => throw new NotSupportedException($"A key of {Key.GetType().Name} signs nothing here.")
+                            };
+
+            return Response(Responses,
+                            Nonce,
+                            Responder,
+                            generator.GetSignatureAlgorithmIdentifier(Hash),
+                            tbs => generator.SignData(tbs, Hash),
+                            ProducedAt);
+
+        }
+
+        /// <summary>
+        /// A successful response signed with a custom signature algorithm
+        /// identifier and signer delegate (used for Ed448 as well as ECDSA/RSA).
+        /// </summary>
+        public static Byte[] Response(IReadOnlyList<OCSPSingleResponse>  Responses,
+                                      Byte[]?                            Nonce,
+                                      X509Certificate2                   Responder,
+                                      Byte[]                             SignatureAlgorithmIdentifier,
+                                      Func<Byte[], Byte[]>               Sign,
                                       DateTimeOffset                     ProducedAt)
         {
 
@@ -462,20 +507,14 @@ namespace cloud.charging.open.PKI.Revocation
 
             #region BasicOCSPResponse, inside OCSPResponse
 
-            var generator  = Key switch {
-                                 ECDsa  ecdsa  => X509SignatureGenerator.CreateForECDsa(ecdsa),
-                                 RSA    rsa    => X509SignatureGenerator.CreateForRSA(rsa, RSASignaturePadding.Pkcs1),
-                                 _             => throw new NotSupportedException($"A key of {Key.GetType().Name} signs nothing here.")
-                             };
-
-            var basic      = new AsnWriter(AsnEncodingRules.DER);
+            var basic = new AsnWriter(AsnEncodingRules.DER);
 
             using (basic.PushSequence())
             {
 
                 basic.WriteEncodedValue(tbs);
-                basic.WriteEncodedValue(generator.GetSignatureAlgorithmIdentifier(Hash));
-                basic.WriteBitString(generator.SignData(tbs, Hash));
+                basic.WriteEncodedValue(SignatureAlgorithmIdentifier);
+                basic.WriteBitString(Sign(tbs));
 
                 using (basic.PushSequence(Context0))
                 using (basic.PushSequence())

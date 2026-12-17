@@ -496,6 +496,127 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region OCSP hardening and disposal
+
+        [Test]
+        public void OCSPRequestListIsBounded()
+        {
+
+            using var store = new PKIStore(directory);
+            var root        = RootCA(store);
+            using var ca    = store.Load(root.Id)!;
+
+            var allowed = Enumerable.Range(1, OCSP.MaxCertificatesPerRequest).Select(i => i.ToString("X2")).ToArray();
+            var tooMany = Enumerable.Range(1, OCSP.MaxCertificatesPerRequest + 1).Select(i => i.ToString("X2")).ToArray();
+
+            var okRequest  = OCSP.Request(ca, allowed, OCSP.SHA1OID);
+            var bigRequest = OCSP.Request(ca, tooMany, OCSP.SHA1OID);
+
+            Assert.Multiple(() => {
+                Assert.That(OCSP.TryParseRequest(okRequest,  out _, out _),          Is.True);
+                Assert.That(OCSP.TryParseRequest(bigRequest, out _, out var error),  Is.False);
+                Assert.That(error,                                                   Does.Contain(OCSP.MaxCertificatesPerRequest.ToString()));
+            });
+
+            Assert.That(OCSP.TryParseResponse(store.AnswerOCSP(okRequest),  out var okResponse,  out _), Is.True);
+            Assert.That(OCSP.TryParseResponse(store.AnswerOCSP(bigRequest), out var bigResponse, out _), Is.True);
+
+            Assert.Multiple(() => {
+                Assert.That(okResponse!.Status,           Is.EqualTo(OCSPResponseStatus.Successful));
+                Assert.That(okResponse.Responses.Count,   Is.EqualTo(OCSP.MaxCertificatesPerRequest));
+                Assert.That(bigResponse!.Status,          Is.EqualTo(OCSPResponseStatus.MalformedRequest));
+                Assert.That(bigResponse.Responses,        Is.Empty);
+            });
+
+        }
+
+        [Test]
+        public void OCSPCacheSkipsUnknownSerialsAndReusesKnownWithinWindow()
+        {
+
+            var start       = new DateTimeOffset(2026, 12, 15, 10, 0, 0, TimeSpan.Zero);
+            var clock       = new Clock(start);
+            using var store = new PKIStore(directory, clock);
+            var root        = RootCA(store);
+            var client      = Issue(store, root, "CS-0001");
+            using var ca    = store.Load(root.Id)!;
+
+            // Unknown serial probes must never fill the OCSP response cache.
+            for (var i = 1; i <= 20; i++)
+            {
+                var probe = Ask(store, root.Id, OCSP.SHA1OID, null, $"DEADBEEF{i:X4}");
+                Assert.That(probe.Responses.Single().Status, Is.EqualTo(OCSPCertStatus.Unknown));
+            }
+
+            Assert.That(store.CachedOCSPAnswerCount, Is.Zero, "unknown serials are not cached");
+
+            // Known certificate is cached and reused byte-for-byte within OCSPReuse.
+            var request     = OCSP.Request(ca, [ client.SerialNumber ], OCSP.SHA1OID);
+            var firstBytes  = store.AnswerOCSP(request);
+            Assert.That(OCSP.TryParseResponse(firstBytes, out var first, out _), Is.True);
+            Assert.That(store.CachedOCSPAnswerCount, Is.EqualTo(1));
+
+            clock.Now = start + TimeSpan.FromMinutes(1);
+            var secondBytes = store.AnswerOCSP(request);
+
+            Assert.Multiple(() => {
+                Assert.That(secondBytes, Is.EqualTo(firstBytes), "cached response reused within OCSPReuse");
+                Assert.That(store.CachedOCSPAnswerCount, Is.EqualTo(1));
+            });
+
+            // Once OCSPReuse passes, the responder signs anew.
+            clock.Now = start + PKIStore.OCSPReuse + TimeSpan.FromSeconds(1);
+            var refreshedBytes = store.AnswerOCSP(request);
+            Assert.That(OCSP.TryParseResponse(refreshedBytes, out var refreshed, out _), Is.True);
+
+            Assert.Multiple(() => {
+                Assert.That(refreshed!.ProducedAt, Is.GreaterThan(first!.ProducedAt!.Value));
+                Assert.That(store.CachedOCSPAnswerCount, Is.EqualTo(1));
+            });
+
+            // Revocation invalidates the cache immediately.
+            Assert.That(store.TryRevoke(client.Id, X509RevocationReason.KeyCompromise, null, "admin",
+                                        out _, out var error, out _, out _, out _), Is.True, error);
+            Assert.That(store.CachedOCSPAnswerCount, Is.Zero);
+
+            var afterRevoke = Ask(store, root.Id, OCSP.SHA1OID, null, client.SerialNumber);
+            Assert.Multiple(() => {
+                Assert.That(afterRevoke.Responses.Single().Status, Is.EqualTo(OCSPCertStatus.Revoked));
+                Assert.That(store.CachedOCSPAnswerCount,           Is.EqualTo(1));
+            });
+
+        }
+
+        [Test]
+        public void StoreDisposeReleasesResourcesIdempotently()
+        {
+
+            var store  = new PKIStore(directory);
+            var root   = RootCA(store);
+            var client = Issue(store, root, "CS-0001");
+            using var ca = store.Load(root.Id)!;
+
+            var request = OCSP.Request(ca, [ client.SerialNumber ], OCSP.SHA1OID);
+            Assert.That(OCSP.TryParseResponse(store.AnswerOCSP(request), out var before, out _), Is.True);
+            Assert.That(before!.Status, Is.EqualTo(OCSPResponseStatus.Successful));
+            Assert.That(store.CachedOCSPAnswerCount, Is.EqualTo(1));
+
+            store.Dispose();
+            store.Dispose(); // idempotent
+
+            Assert.Multiple(() => {
+                Assert.That(store.CachedOCSPAnswerCount, Is.Zero);
+                Assert.That(() => store.AnswerOCSP(request), Throws.InstanceOf<ObjectDisposedException>());
+            });
+
+            using var reopened = new PKIStore(directory);
+            Assert.That(OCSP.TryParseResponse(reopened.AnswerOCSP(request), out var after, out _), Is.True);
+            Assert.That(after!.Responses.Single().Status, Is.EqualTo(OCSPCertStatus.Good));
+
+        }
+
+        #endregion
+
     }
 
 }

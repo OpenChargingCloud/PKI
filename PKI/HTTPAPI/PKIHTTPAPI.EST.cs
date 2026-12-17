@@ -275,9 +275,9 @@ namespace cloud.charging.open.PKI
 
         /// <summary>
         /// GET /.well-known/est[/label]/csrattrs: what is asked of a CSR, RFC
-        /// 7030, section 4.5.2 - for a certificate of ISO 15118, a key of
-        /// secp256r1 and a signature of ECDSA with SHA-256; for every other,
-        /// nothing in particular, 204.
+        /// 7030, section 4.5.2 - for ISO 15118-2, secp256r1 and ECDSA with
+        /// SHA-256; for ISO 15118-20, secp521r1 with SHA-512 or Ed448 (matching
+        /// the CA); for every other, nothing in particular, 204.
         /// </summary>
         private Task<HTTPResponse> ESTCSRAttributes(HTTPRequest Request)
         {
@@ -293,10 +293,13 @@ namespace cloud.charging.open.PKI
                                            CacheControl    = "no-store"
                                        }.WithCommonSecurityHeaders().AsImmutable);
 
+            var issuer  = PKI.Store.Get(profile.IssuerId);
+            var version = issuer?.V2GVersion ?? ISO15118Version.V2;
+
             return Task.FromResult(new HTTPResponse.Builder(Request) {
                                        HTTPStatusCode  = HTTPStatusCode.OK,
                                        ContentType     = CSRAttributesContentType,
-                                       Content         = Encoding.ASCII.GetBytes(Convert.ToBase64String(ISO15118CSRAttributes(), Base64FormattingOptions.InsertLineBreaks) + "\r\n"),
+                                       Content         = Encoding.ASCII.GetBytes(Convert.ToBase64String(ISO15118CSRAttributes(version, issuer?.KeyAlgorithm), Base64FormattingOptions.InsertLineBreaks) + "\r\n"),
                                        CacheControl    = "no-store"
                                    }.Set("Content-Transfer-Encoding", "base64").
                                      WithCommonSecurityHeaders().AsImmutable);
@@ -304,11 +307,13 @@ namespace cloud.charging.open.PKI
         }
 
         /// <summary>
-        /// The CsrAttrs of RFC 7030, section 4.5.2, that ask for what ISO
-        /// 15118-2 signs: ecdsa-with-SHA256, and an id-ecPublicKey of secp256r1
-        /// - as the example of RFC 7030, section 4.5.2, asks for P-384.
+        /// The CsrAttrs of RFC 7030, section 4.5.2, for ISO 15118:
+        /// - ISO 15118-2: ecdsa-with-SHA256 + id-ecPublicKey (secp256r1)
+        /// - ISO 15118-20 (secp521r1): ecdsa-with-SHA512 + id-ecPublicKey (secp521r1)
+        /// - ISO 15118-20 (Ed448): id-Ed448 (1.3.101.113)
         /// </summary>
-        private static Byte[] ISO15118CSRAttributes()
+        private static Byte[] ISO15118CSRAttributes(ISO15118Version  Version,
+                                                    String?          IssuerKeyAlgorithm)
         {
 
             var writer = new AsnWriter(AsnEncodingRules.DER);
@@ -316,13 +321,32 @@ namespace cloud.charging.open.PKI
             using (writer.PushSequence())
             {
 
-                writer.WriteObjectIdentifier("1.2.840.10045.4.3.2");          // ecdsa-with-SHA256
-
-                using (writer.PushSequence())
+                if (Version == ISO15118Version.V20 &&
+                    String.Equals(IssuerKeyAlgorithm, KeyAlgorithm.Ed448.Name, StringComparison.OrdinalIgnoreCase))
                 {
-                    writer.WriteObjectIdentifier("1.2.840.10045.2.1");        // id-ecPublicKey
-                    using (writer.PushSetOf())
-                        writer.WriteObjectIdentifier("1.2.840.10045.3.1.7");  // secp256r1
+                    writer.WriteObjectIdentifier(KeyAlgorithm.Ed448OID);          // id-Ed448
+                }
+                else if (Version == ISO15118Version.V20)
+                {
+                    writer.WriteObjectIdentifier("1.2.840.10045.4.3.4");          // ecdsa-with-SHA512
+
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteObjectIdentifier("1.2.840.10045.2.1");        // id-ecPublicKey
+                        using (writer.PushSetOf())
+                            writer.WriteObjectIdentifier("1.3.132.0.35");         // secp521r1
+                    }
+                }
+                else
+                {
+                    writer.WriteObjectIdentifier("1.2.840.10045.4.3.2");          // ecdsa-with-SHA256
+
+                    using (writer.PushSequence())
+                    {
+                        writer.WriteObjectIdentifier("1.2.840.10045.2.1");        // id-ecPublicKey
+                        using (writer.PushSetOf())
+                            writer.WriteObjectIdentifier("1.2.840.10045.3.1.7");  // secp256r1
+                    }
                 }
 
             }
@@ -454,7 +478,9 @@ namespace cloud.charging.open.PKI
                     return ESTError(Request, HTTPStatusCode.BadRequest,
                                     "A certificate is renewed for the subject and the names it has: the CSR asks for others.");
 
-                if (renewed.Profile != profile.Profile || renewed.V2G != profile.V2G)
+                var issuerVersion = PKI.Store.Get(profile.IssuerId)?.V2GVersion;
+
+                if (renewed.Profile != profile.Profile || renewed.V2G != profile.V2G || renewed.V2GVersion != issuerVersion)
                     return ESTError(Request, HTTPStatusCode.BadRequest,
                                     $"The {renewed.InWords} '{renewed.CommonName}' is not renewed as a {profile.InWords}{(label is null ? "" : $" at the label '{label}'")}.");
 

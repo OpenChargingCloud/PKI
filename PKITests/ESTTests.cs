@@ -947,6 +947,103 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region ESTServesISO15118_20CSRAttributesAndEnrollsEd448()
+
+        /// <summary>
+        /// ISO 15118-20 over EST: csrattrs advertises secp521r1/ecdsa-with-SHA512
+        /// below a P-521 CA and id-Ed448 below an Ed448 CA, and simpleenroll signs
+        /// an Ed448 CSR into an ISO 15118-20 SECC certificate while refusing P-256.
+        /// </summary>
+        [Test]
+        public async Task ESTServesISO15118_20CSRAttributesAndEnrollsEd448()
+        {
+
+            await TestPorts.StartedOnFreshPorts(() => PKIFrom());
+
+            Assert.That(pki!.Store.TryCreateRootCA(new SubjectName("V2G-20 P521 Root", "OCC", null, "DE"), KeyAlgorithm.ECC_P521, 3650, null, null, null,
+                                                   out var p521Root, out var error, out _, V2GDomain.V2G, ISO15118Version.V20), Is.True, error);
+            Assert.That(pki.Store.TryCreateRootCA(new SubjectName("V2G-20 Ed448 Root", "OCC", null, "DE"), KeyAlgorithm.Ed448,    3650, null, null, null,
+                                                  out var ed448Root, out error, out _, V2GDomain.V2G, ISO15118Version.V20), Is.True, error);
+
+            var labels = new Dictionary<String, ESTProfile> {
+                             ["secc20-p521"]  = new ESTProfile(p521Root!.Id,  CertificateProfile.Server, 60),
+                             ["secc20-ed448"] = new ESTProfile(ed448Root!.Id, CertificateProfile.Server, 60)
+                         };
+
+            Assert.That(pki.TrySetEST(new ESTSettings(null, labels, false), out error), Is.True, error);
+
+            var registrar = await Account(User_Id.Parse("registrar20"), "registrar");
+
+            using var http = new HttpClient { BaseAddress = new Uri(pki.WebInterfaceURL.ToString()), Timeout = TimeSpan.FromSeconds(30) };
+
+            async Task<HttpResponseMessage> Enroll(String Path, System.Net.Http.Headers.AuthenticationHeaderValue Auth, HttpContent Content)
+            {
+                using var post = new HttpRequestMessage(HttpMethod.Post, Path) { Content = Content };
+                post.Headers.Authorization = Auth;
+                return await http.SendAsync(post);
+            }
+
+            #region csrattrs for P-521 and Ed448
+
+            using var p521AttrsResponse  = await http.GetAsync(".well-known/est/secc20-p521/csrattrs");
+            using var ed448AttrsResponse = await http.GetAsync(".well-known/est/secc20-ed448/csrattrs");
+
+            Assert.That(p521AttrsResponse.StatusCode,  Is.EqualTo(HttpStatusCode.OK));
+            Assert.That(ed448AttrsResponse.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+
+            var p521Der   = Convert.FromBase64String(await p521AttrsResponse.Content.ReadAsStringAsync());
+            var p521Seq   = new System.Formats.Asn1.AsnReader(p521Der, System.Formats.Asn1.AsnEncodingRules.DER).ReadSequence();
+            var p521Sig   = p521Seq.ReadObjectIdentifier();
+            var p521Attr  = p521Seq.ReadSequence();
+            var p521Key   = p521Attr.ReadObjectIdentifier();
+            var p521Curve = p521Attr.ReadSetOf().ReadObjectIdentifier();
+
+            var ed448Der  = Convert.FromBase64String(await ed448AttrsResponse.Content.ReadAsStringAsync());
+            var ed448Seq  = new System.Formats.Asn1.AsnReader(ed448Der, System.Formats.Asn1.AsnEncodingRules.DER).ReadSequence();
+            var ed448Oid  = ed448Seq.ReadObjectIdentifier();
+
+            Assert.Multiple(() => {
+                Assert.That(p521Sig,   Is.EqualTo("1.2.840.10045.4.3.4"), "ecdsa-with-SHA512");
+                Assert.That(p521Key,   Is.EqualTo("1.2.840.10045.2.1"),   "id-ecPublicKey");
+                Assert.That(p521Curve, Is.EqualTo("1.3.132.0.35"),        "secp521r1");
+                Assert.That(ed448Oid,  Is.EqualTo(KeyAlgorithm.Ed448OID), "id-Ed448");
+            });
+
+            #endregion
+
+            #region simpleenroll with Ed448 succeeds; P-256 is refused
+
+            var ed448CsrPem = BouncyCrypto.CreateEd448CSRPem(new X500DistinguishedName("CN=DE*ABC*E20448*1, O=OCC, C=DE"), out _);
+            var ed448Fields = PemEncoding.Find(ed448CsrPem);
+            var ed448CsrDer = Convert.FromBase64String(ed448CsrPem[ed448Fields.Base64Data]);
+
+            using var enrolled = await Enroll(".well-known/est/secc20-ed448/simpleenroll", registrar, AsPKCS10(ed448CsrDer));
+            Assert.That(enrolled.StatusCode, Is.EqualTo(HttpStatusCode.OK), await enrolled.Content.ReadAsStringAsync());
+
+            using var issued     = (await CertificatesOf(enrolled)).Single();
+            using var edRootCert = pki.Store.Load(ed448Root.Id)!;
+            var kept             = pki.Store.Get(Id(issued))!;
+
+            Assert.Multiple(() => {
+                Assert.That(kept.V2G,                                            Is.EqualTo(V2GDomain.CPO));
+                Assert.That(kept.V2GVersion,                                     Is.EqualTo(ISO15118Version.V20));
+                Assert.That(kept.KeyAlgorithm,                                   Is.EqualTo("ed448"));
+                Assert.That(BouncyCrypto.VerifyCertificateSignature(issued, edRootCert), Is.True);
+            });
+
+            var (p256Key, p256Csr) = SECCKeyAndCSR("DE*ABC*E20448*2");
+            using (p256Key)
+            {
+                using var refused = await Enroll(".well-known/est/secc20-ed448/simpleenroll", registrar, AsPKCS10(p256Csr));
+                Assert.That(refused.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+            }
+
+            #endregion
+
+        }
+
+        #endregion
+
     }
 
 }

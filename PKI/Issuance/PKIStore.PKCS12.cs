@@ -108,23 +108,29 @@ namespace cloud.charging.open.PKI.Issuance
             using (key)
             {
 
-                using var withKey  = key switch {
-                                         ECDsa  ecdsa  => x509.CopyWithPrivateKey(ecdsa),
-                                         RSA    rsa    => x509.CopyWithPrivateKey(rsa),
-                                         _             => throw new NotSupportedException($"A key of {key.GetType().Name} goes into no PKCS#12 file here.")
-                                     };
-
-                var collection     = new X509Certificate2Collection(withKey);
-                var above          = Chain(certificate.Id).
-                                         Skip (1).
-                                         Where(one => one.Profile != CertificateProfile.RootCA).
-                                         Select(one => Load(one.Id)).
-                                         OfType<X509Certificate2>().
-                                         ToList();
+                var above = Chain(certificate.Id).
+                                Skip (1).
+                                Where(one => one.Profile != CertificateProfile.RootCA).
+                                Select(one => Load(one.Id)).
+                                OfType<X509Certificate2>().
+                                ToList();
 
                 try
                 {
 
+                    if (key.Ed448Key is not null)
+                    {
+                        PKCS12 = BouncyCrypto.ExportEd448Pkcs12(x509, key.Ed448Key, above, FilePassword, Legacy);
+                        return true;
+                    }
+
+                    using var withKey  = key.NetKey switch {
+                                             ECDsa  ecdsa  => x509.CopyWithPrivateKey(ecdsa),
+                                             RSA    rsa    => x509.CopyWithPrivateKey(rsa),
+                                             _             => throw new NotSupportedException($"A key of {key.NetKey?.GetType().Name ?? "unknown"} goes into no PKCS#12 file here.")
+                                         };
+
+                    var collection     = new X509Certificate2Collection(withKey);
                     collection.AddRange(above.ToArray());
 
                     PKCS12 = Legacy

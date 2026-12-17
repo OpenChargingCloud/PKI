@@ -60,7 +60,8 @@ namespace cloud.charging.open.PKI.Issuance
                                            String?                 CreatedBy,
                                            DateTimeOffset?         RevokedAt         = null,
                                            String?                 RevocationReason  = null,
-                                           V2GDomain?              V2G               = null)
+                                           V2GDomain?              V2G               = null,
+                                           ISO15118Version?        V2GVersion        = null)
     {
 
         #region InWords
@@ -123,7 +124,8 @@ namespace cloud.charging.open.PKI.Issuance
                            new JProperty("createdBy",                CreatedBy),
                            new JProperty("revokedAt",                RevokedAt?.ToString("o", CultureInfo.InvariantCulture)),
                            new JProperty("revocationReason",         RevocationReason),
-                           new JProperty("v2g",                      V2G?.AsText())
+                           new JProperty("v2g",                      V2G?.AsText()),
+                           new JProperty("v2gVersion",               V2GVersion?.AsText())
                        );
 
             if (Now is not null)
@@ -156,6 +158,13 @@ namespace cloud.charging.open.PKI.Issuance
                     return null;
                 }
 
+                var v2g = ISO15118.TryParse(json.Value<String>("v2g"), out var parsedV2G) ? parsedV2G : null;
+                var v2gVersion = v2g is null
+                                     ? null
+                                     : ISO15118.TryParseVersion(json.Value<String>("v2gVersion"), out var parsedVersion)
+                                           ? parsedVersion
+                                           : ISO15118Version.V2;
+
                 return new IssuedCertificate(
                            Id:                       json.Value<String>("id")!.ToLowerInvariant(),
                            Profile:                  profile.Value,
@@ -174,7 +183,8 @@ namespace cloud.charging.open.PKI.Issuance
                            FromCSR:                  json.Value<Boolean?>("fromCSR")       ?? false,
                            CreatedAt:                DateTimeOffset.Parse(json.Value<String>("createdAt")!, CultureInfo.InvariantCulture),
                            CreatedBy:                json.Value<String>("createdBy"),
-                           V2G:                      ISO15118.TryParse(json.Value<String>("v2g"), out var v2g) ? v2g : null
+                           V2G:                      v2g,
+                           V2GVersion:               v2gVersion
                        );
 
             }

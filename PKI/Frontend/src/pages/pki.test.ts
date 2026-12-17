@@ -23,11 +23,11 @@ const { pkiPage } = await import('./pki.ts');
 
 const everything = [ 'authorities:read', 'authorities:edit', 'issuance:read', 'issuance:edit' ];
 
-function certificate(id: string, commonName: string, profile: string, issuerId: string | null, keyEncrypted = false, v2g: string | null = null): Record<string, unknown> {
+function certificate(id: string, commonName: string, profile: string, issuerId: string | null, keyEncrypted = false, v2g: string | null = null, v2gVersion: string | null = null, keyAlgorithm = 'ecc-p384'): Record<string, unknown> {
     return { id, profile, commonName, subject: `CN=${commonName}`, issuer: 'CN=Root', issuerId, serialNumber: '01',
-             notBefore: '2026-01-01T00:00:00Z', notAfter: '2036-01-01T00:00:00Z', keyAlgorithm: 'ecc-p384',
+             notBefore: '2026-01-01T00:00:00Z', notAfter: '2036-01-01T00:00:00Z', keyAlgorithm,
              subjectAlternativeNames: [], pathLength: null, hasPrivateKey: true, keyEncrypted, fromCSR: false,
-             createdAt: '2026-01-01T00:00:00Z', createdBy: 'alice', status: 'valid', revokedAt: null, revocationReason: null, v2g };
+             createdAt: '2026-01-01T00:00:00Z', createdBy: 'alice', status: 'valid', revokedAt: null, revocationReason: null, v2g, v2gVersion: v2g ? (v2gVersion ?? '15118-2') : null };
 }
 
 /** What the details of a certificate add to what its list says. */
@@ -74,7 +74,7 @@ function pki({ method, path, body }: Asked): unknown {
 
     if (method === 'GET' && path === '/pki/certificates')
         return { certificates, total: certificates.length, directory: '/srv/pki', maxValidityDays: 36500, minKeyPasswordLength: 8,
-                 keyAlgorithms: [ 'ecc-p256', 'ecc-p384', 'ecc-p521', 'rsa-2048', 'rsa-3072', 'rsa-4096' ] };
+                 keyAlgorithms: [ 'ecc-p256', 'ecc-p384', 'ecc-p521', 'ed448', 'rsa-2048', 'rsa-3072', 'rsa-4096' ] };
 
     if (method === 'GET' && path === '/pki/transparency')
         return { logId: 'bG9nIGlk', publicKey: '-----BEGIN PUBLIC KEY-----\nMFk\n-----END PUBLIC KEY-----\n', treeSize: logged.length,
@@ -152,14 +152,15 @@ function pki({ method, path, body }: Asked): unknown {
     }
 
     if (method === 'POST' && path === '/pki/certificates') {
-        const asked = body as { subject: { commonName: string }; profile: string; issuer: string; v2g: string | null };
-        const made  = certificate('dd', asked.subject.commonName, asked.profile, asked.issuer, false, asked.v2g);
+        const asked = body as { subject: { commonName: string }; profile: string; issuer: string; v2g: string | null; v2gVersion?: string | null; keyAlgorithm: string };
+        const made  = certificate('dd', asked.subject.commonName, asked.profile, asked.issuer, false, asked.v2g, asked.v2gVersion ?? null, asked.keyAlgorithm);
         certificates = [ made, ...certificates ];
         return detailed(made);
     }
 
     if (method === 'POST' && path === '/pki/rootCAs') {
-        const made = certificate('cc', (body as { subject: { commonName: string } }).subject.commonName, 'rootCA', null, false, (body as { v2g: string | null }).v2g);
+        const asked = body as { subject: { commonName: string }; v2g: string | null; v2gVersion?: string | null; keyAlgorithm: string };
+        const made = certificate('cc', asked.subject.commonName, 'rootCA', null, false, asked.v2g, asked.v2gVersion ?? null, asked.keyAlgorithm);
         certificates = [ made, ...certificates ];
         return { ...made, pem: '', chainPem: '', chain: [], issuedCount: 0, belowCount: 0, mayDownloadPrivateKey: false };
     }
@@ -642,6 +643,63 @@ describe('the PKI page', () => {
 
         assert.match(root.querySelector('#pki-details-profile')!.textContent!, /SECC.*ISO 15118-2, domain CPO/s);
         assert.doesNotMatch(root.querySelector('#pki-details-log')!.textContent!, /timestamp in the certificate/, 'none in a certificate of ISO 15118');
+
+    });
+
+    it('makes an ISO 15118-20 root CA with Ed448 and issues an ISO 15118-20 SECC certificate', async () => {
+
+        certificates = [];
+
+        const root = await open(pkiPage, '/pki?tab=root-ca', everything, pki, root => root.querySelector('#root-ca-form') !== null);
+
+        const v2g = root.querySelector<HTMLSelectElement>('#root-ca-form select[name="v2g"]')!;
+        v2g.value = 'V2G';
+        v2g.dispatchEvent(new Event('change', { bubbles: true }));
+
+        await until(() => root.querySelector('#root-ca-form select[name="v2gVersion"]') !== null, 'edition selector was not shown');
+
+        const version = root.querySelector<HTMLSelectElement>('#root-ca-form select[name="v2gVersion"]')!;
+        version.value = '15118-20';
+        version.dispatchEvent(new Event('change', { bubbles: true }));
+
+        await until(() => root.querySelector('#root-ca-form select[name="keyAlgorithm"]') !== null, 'ISO 15118-20 key selector was not shown');
+
+        const keySelect = root.querySelector<HTMLSelectElement>('#root-ca-form select[name="keyAlgorithm"]')!;
+        assert.deepEqual([ ...keySelect.options ].map(option => option.value), [ 'ecc-p521', 'ed448' ]);
+
+        keySelect.value = 'ed448';
+        keySelect.dispatchEvent(new Event('change', { bubbles: true }));
+
+        field(root, '#root-ca-form', 'commonName').value = 'V2G-20 Root CA';
+
+        submit(root, '#root-ca-form');
+
+        await until(() => root.querySelector('#pki-made') !== null, 'nothing said the ISO 15118-20 root CA was made');
+
+        const sentRoot = asked.find(one => one.method === 'POST' && one.path === '/pki/rootCAs')!.body as Record<string, unknown>;
+        assert.equal(sentRoot['v2g'],          'V2G');
+        assert.equal(sentRoot['v2gVersion'],   '15118-20');
+        assert.equal(sentRoot['keyAlgorithm'], 'ed448');
+
+        // Now issue a SECC certificate below an ISO 15118-20 Ed448 sub-CA
+        certificates = [ certificate('vv20', 'CPO-20 Sub-CA 2', 'subCA', 'cc', false, 'V2G', '15118-20', 'ed448') ];
+        const root2  = await open(pkiPage, '/pki?tab=issue', everything, pki, r => r.querySelector('#issue-form') !== null);
+
+        const issueKey = root2.querySelector<HTMLSelectElement>('#issue-form select[name="keyAlgorithm"]')!;
+        assert.equal(issueKey.value, 'ed448', 'defaults to the issuer key algorithm');
+        assert.deepEqual([ ...issueKey.options ].map(option => option.value), [ 'ecc-p521', 'ed448' ]);
+        assert.match(root2.querySelector('#issue-form select[name="v2g"]')!.textContent!, /ISO 15118-20/);
+
+        field(root2, '#issue-form', 'commonName').value = 'DE*ABC*E202020*1';
+        submit(root2, '#issue-form');
+
+        await until(() => root2.querySelector('#pki-details-profile') !== null, 'details of ISO 15118-20 SECC were not opened');
+
+        const sentLeaf = asked.find(one => one.method === 'POST' && one.path === '/pki/certificates')!.body as Record<string, unknown>;
+        assert.equal(sentLeaf['v2g'],          'CPO');
+        assert.equal(sentLeaf['v2gVersion'],   '15118-20');
+        assert.equal(sentLeaf['keyAlgorithm'], 'ed448');
+        assert.match(root2.querySelector('#pki-details-profile')!.textContent!, /SECC.*ISO 15118-20, domain CPO/s);
 
     });
 

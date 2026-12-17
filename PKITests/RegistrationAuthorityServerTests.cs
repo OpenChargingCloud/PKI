@@ -17,6 +17,9 @@
 
 #region Usings
 
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
 using NUnit.Framework;
 
 using org.GraphDefined.Vanaheimr.Illias;
@@ -28,6 +31,10 @@ using cloud.charging.open.protocols.WWCP.Node.Streams;
 using cloud.charging.open.protocols.WWCP.Node.TestKit;
 using cloud.charging.open.protocols.WWCP.Node.Connections;
 using cloud.charging.open.protocols.WWCP.Node.Configuration;
+
+using cloud.charging.open.PKI.Enrollment;
+using cloud.charging.open.PKI.Issuance;
+using cloud.charging.open.PKI.Revocation;
 
 #endregion
 
@@ -117,14 +124,14 @@ namespace cloud.charging.open.PKI.Tests
         /// The registration authority written down, inbound, with a login of the
         /// given password: the id of its connection.
         /// </summary>
-        private String WriteDown(String Password)
+        private String WriteDown(String Password, String Name = Login)
         {
 
-            Assert.That(pki!.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse(Login), Password, null, I18NString.Create("tests"), out var error),
+            Assert.That(pki!.WebSocketLogins.TrySetPasswordAuthentication(User_Id.Parse(Name), Password, null, I18NString.Create("tests"), out var error),
                         Is.True, error);
 
-            Assert.That(pki.Connections.TryAddConnection(I18NString.Create("The CSMS, a registration authority"),
-                                                         URL.Parse($"ws://127.0.0.1:{raPort}/{Login}"),
+            Assert.That(pki.Connections.TryAddConnection(I18NString.Create($"The CSMS '{Name}', a registration authority"),
+                                                         URL.Parse($"ws://127.0.0.1:{raPort}/{Name}"),
                                                          "RegistrationAuthority", true, null, null,
                                                          out var inbound, out error,
                                                          Inbound: true),
@@ -281,6 +288,144 @@ namespace cloud.charging.open.PKI.Tests
             Assert.That(pki.RAServerRunning, Is.False);
 
             pki = null;
+
+        }
+
+        #endregion
+
+        #region ARegistrationAuthoritySignsAndRevokesItsOwnCertificatesOnly()
+
+        /// <summary>
+        /// A registration authority signs a CSR at a configured EST label,
+        /// fetches the CA chain, CRL and OCSP status, and revokes certificates
+        /// it had signed itself - while another registration authority is
+        /// refused when trying to revoke them.
+        /// </summary>
+        [Test]
+        public async Task ARegistrationAuthoritySignsAndRevokesItsOwnCertificatesOnly()
+        {
+
+            await TestPorts.StartedOnFreshPorts(PKIFrom);
+
+            Assert.That(pki!.Store.TryCreateRootCA(new SubjectName("RA Root CA"), KeyAlgorithm.ECC_P256, 365, null, null, "test",
+                                                   out var root, out var error, out _), Is.True, error);
+            Assert.That(pki.Store.TryIssue(root!.Id, null, CertificateProfile.SubCA, new SubjectName("RA Sub-CA"), KeyAlgorithm.ECC_P256, 180, [], 0, null, "test",
+                                           out var sub, out error, out _), Is.True, error);
+
+            var est = new ESTSettings(null, new Dictionary<String, ESTProfile> {
+                          ["stations"] = new ESTProfile(sub!.Id, CertificateProfile.Client, 30)
+                      }, false, false);
+            Assert.That(pki.TrySetEST(est, out error), Is.True, error);
+
+            var pw1 = "first-ra-password-"  + Guid.NewGuid().ToString("N");
+            var pw2 = "second-ra-password-" + Guid.NewGuid().ToString("N");
+            WriteDown(pw1, "csms-01");
+            WriteDown(pw2, "csms-02");
+
+            using var stationKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var csr              = new CertificateRequest("CN=CS-0001", stationKey, HashAlgorithmName.SHA256).CreateSigningRequestPem();
+
+            var (client1, response1) = await ConnectAs("csms-01", pw1);
+            var (client2, response2) = await ConnectAs("csms-02", pw2);
+
+            await using (client1)
+            await using (client2)
+            {
+
+                Assert.That(response1.HTTPStatusCode, Is.EqualTo(HTTPStatusCode.SwitchingProtocols));
+                Assert.That(response2.HTTPStatusCode, Is.EqualTo(HTTPStatusCode.SwitchingProtocols));
+
+                await using var channel1 = new PKIMessageChannel(client1.Stream);
+                await using var channel2 = new PKIMessageChannel(client2.Stream);
+
+                // 1. CA chain at label
+                var caCerts = GetCACertificatesResponse.Parse(
+                                  await channel1.Request(PKIActions.GetCACertificates,
+                                                         new GetCACertificatesRequest("stations").ToJSON()));
+
+                Assert.Multiple(() => {
+                    Assert.That(caCerts.Status,           Is.EqualTo(PKIStatus.Accepted));
+                    Assert.That(caCerts.CertificateChain, Does.Contain("BEGIN CERTIFICATE"));
+                });
+
+                // 2. Unknown label and invalid CSR are rejected
+                var unknownLabel = SignCertificateResponse.Parse(
+                                       await channel1.Request(PKIActions.SignCertificate,
+                                                              new SignCertificateRequest(csr, "unknown-label").ToJSON()));
+
+                var invalidCSR   = SignCertificateResponse.Parse(
+                                       await channel1.Request(PKIActions.SignCertificate,
+                                                              new SignCertificateRequest("not-a-csr", "stations").ToJSON()));
+
+                Assert.Multiple(() => {
+                    Assert.That(unknownLabel.Status,           Is.EqualTo(PKIStatus.Rejected));
+                    Assert.That(unknownLabel.StatusInfo?.ReasonCode, Is.EqualTo("UnknownLabel"));
+                    Assert.That(invalidCSR.Status,             Is.EqualTo(PKIStatus.Rejected));
+                    Assert.That(invalidCSR.StatusInfo?.ReasonCode, Is.EqualTo("InvalidCSR"));
+                });
+
+                // 3. Sign a valid CSR as csms-01
+                var signed = SignCertificateResponse.Parse(
+                                 await channel1.Request(PKIActions.SignCertificate,
+                                                        new SignCertificateRequest(csr, "stations").ToJSON()));
+
+                Assert.Multiple(() => {
+                    Assert.That(signed.Status,           Is.EqualTo(PKIStatus.Accepted));
+                    Assert.That(signed.CertificateId,    Is.Not.Null.And.Not.Empty);
+                    Assert.That(signed.CertificateChain, Does.Contain("BEGIN CERTIFICATE"));
+                });
+
+                var issued = pki.Store.Get(signed.CertificateId!)!;
+                Assert.That(issued.CreatedBy, Is.EqualTo(PKI.CreatedByPrefix + "csms-01"));
+
+                // 4. csms-02 must NOT be allowed to revoke csms-01's certificate
+                var crossRevoke = RevokeCertificateResponse.Parse(
+                                      await channel2.Request(PKIActions.RevokeCertificate,
+                                                             new RevokeCertificateRequest(CertificateId: issued.Id, Reason: "superseded").ToJSON()));
+
+                Assert.Multiple(() => {
+                    Assert.That(crossRevoke.Status,                 Is.EqualTo(PKIStatus.Rejected));
+                    Assert.That(crossRevoke.StatusInfo?.ReasonCode, Is.EqualTo("NotYours"));
+                });
+
+                var stillValid = GetCertificateStatusResponse.Parse(
+                                     await channel2.Request(PKIActions.GetCertificateStatus,
+                                                            new GetCertificateStatusRequest(CertificateId: issued.Id).ToJSON()));
+                Assert.That(stillValid.CertificateStatus, Is.EqualTo("valid"));
+
+                // 5. csms-01 revokes its own certificate, and CRL + OCSP reflect it
+                var ownRevoke = RevokeCertificateResponse.Parse(
+                                    await channel1.Request(PKIActions.RevokeCertificate,
+                                                           new RevokeCertificateRequest(CertificateId: issued.Id, Reason: "superseded").ToJSON()));
+                Assert.That(ownRevoke.Status, Is.EqualTo(PKIStatus.Accepted));
+
+                var nowRevoked = GetCertificateStatusResponse.Parse(
+                                     await channel1.Request(PKIActions.GetCertificateStatus,
+                                                            new GetCertificateStatusRequest(CertificateId: issued.Id).ToJSON()));
+                Assert.Multiple(() => {
+                    Assert.That(nowRevoked.Status,            Is.EqualTo(PKIStatus.Accepted));
+                    Assert.That(nowRevoked.CertificateStatus, Is.EqualTo("revoked"));
+                    Assert.That(nowRevoked.RevocationReason,  Is.EqualTo("superseded"));
+                });
+
+                var crlResponse = GetCRLResponse.Parse(
+                                      await channel1.Request(PKIActions.GetCRL,
+                                                             new GetCRLRequest(Label: "stations").ToJSON()));
+                Assert.Multiple(() => {
+                    Assert.That(crlResponse.Status, Is.EqualTo(PKIStatus.Accepted));
+                    Assert.That(crlResponse.CRL,    Does.Contain("BEGIN X509 CRL"));
+                });
+
+                using var subCert = pki.Store.Load(sub.Id)!;
+                var ocspAnswer    = GetOCSPResponseResponse.Parse(
+                                        await channel1.Request(PKIActions.GetOCSPResponse,
+                                                               new GetOCSPResponseRequest(Convert.ToBase64String(OCSP.Request(subCert, [ issued.SerialNumber ]))).ToJSON()));
+
+                Assert.That(ocspAnswer.Status, Is.EqualTo(PKIStatus.Accepted));
+                Assert.That(OCSP.TryParseResponse(ocspAnswer.DER!, out var parsedOCSP, out var ocspError), Is.True, ocspError);
+                Assert.That(parsedOCSP!.Responses.Single().Status, Is.EqualTo(OCSPCertStatus.Revoked));
+
+            }
 
         }
 

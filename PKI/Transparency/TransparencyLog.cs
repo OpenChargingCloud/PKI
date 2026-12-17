@@ -206,7 +206,7 @@ namespace cloud.charging.open.PKI.Transparency
     /// merge delay is none.
     /// </para>
     /// </remarks>
-    public sealed class TransparencyLog
+    public sealed class TransparencyLog : IDisposable
     {
 
         #region Data
@@ -230,6 +230,7 @@ namespace cloud.charging.open.PKI.Transparency
         private readonly  TimeProvider                    timeProvider;
 
         private           SignedTreeHead?                 treeHead;
+        private           Boolean                         disposed;
 
         #endregion
 
@@ -350,6 +351,29 @@ namespace cloud.charging.open.PKI.Transparency
             #endregion
 
             Load();
+
+        }
+
+        #endregion
+
+        #region Dispose()
+
+        /// <summary>
+        /// Release the signing key of the transparency log.
+        /// </summary>
+        public void Dispose()
+        {
+
+            lock (gate)
+            {
+
+                if (disposed)
+                    return;
+
+                disposed = true;
+                key.Dispose();
+
+            }
 
         }
 

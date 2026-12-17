@@ -487,9 +487,30 @@ namespace cloud.charging.open.PKI
 
             revocationTimer = null;
 
-            ACMEValidator.Dispose();
-
             await base.OnStopping();
+
+        }
+
+        #endregion
+
+        #region (public override) DisposeAsync()
+
+        /// <summary>
+        /// Stop the PKI and release the keys of its store and the HTTP client
+        /// of its ACME validator once the HTTP server no longer serves requests.
+        /// </summary>
+        public override async ValueTask DisposeAsync()
+        {
+
+            try
+            {
+                await base.DisposeAsync();
+            }
+            finally
+            {
+                ACMEValidator.Dispose();
+                Store.Dispose();
+            }
 
         }
 

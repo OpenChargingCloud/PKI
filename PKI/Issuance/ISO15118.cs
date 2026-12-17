@@ -27,7 +27,29 @@ namespace cloud.charging.open.PKI.Issuance
 {
 
     /// <summary>
-    /// The domain of a certificate of ISO 15118-2 - Plug &amp; Charge - as
+    /// Which edition of ISO 15118 a Plug &amp; Charge certificate belongs to:
+    /// ISO 15118-2 (secp256r1, 800 bytes) or ISO 15118-20 (secp521r1 or Ed448,
+    /// 1,600 bytes, TLS 1.3 extended key usages on leaf certificates).
+    /// </summary>
+    public enum ISO15118Version
+    {
+
+        /// <summary>
+        /// ISO 15118-2: ECDSA on secp256r1 with SHA-256, at most 800 bytes.
+        /// </summary>
+        V2,
+
+        /// <summary>
+        /// ISO 15118-20: ECDSA on secp521r1 with SHA-512, or Ed448, at most
+        /// 1,600 bytes.
+        /// </summary>
+        V20
+
+    }
+
+
+    /// <summary>
+    /// The domain of a certificate of ISO 15118 - Plug &amp; Charge - as
     /// the DomainComponent of its subject says it.
     /// </summary>
     public enum V2GDomain
@@ -66,37 +88,40 @@ namespace cloud.charging.open.PKI.Issuance
 
 
     /// <summary>
-    /// The certificates of ISO 15118-2 - its PKI of Plug &amp; Charge - as
-    /// this PKI makes them.
+    /// The certificates of ISO 15118-2 and ISO 15118-20 - the PKI of Plug &amp;
+    /// Charge - as this PKI makes them.
     /// </summary>
     /// <remarks>
     /// <para>
-    /// Every key ECDSA on secp256r1, every signature ECDSA with SHA-256; a
-    /// DomainComponent first in every subject, saying the domain; at most two
-    /// sub-CAs below a root, the first of path length 1, the second 0; and no
-    /// certificate larger than 800 bytes, which is what the message of ISO
-    /// 15118-2 carries one in. The extensions are those the profiles name and
-    /// nothing else: basic constraints and key usage, both critical, the key
-    /// identifiers, and below a root the CRL and the OCSP responder - no
-    /// extended key usage, no alternative names, and no signed certificate
+    /// ISO 15118-2 uses ECDSA on secp256r1 with SHA-256, at most 800 bytes per
+    /// certificate, with no extended key usage. ISO 15118-20 uses ECDSA on
+    /// secp521r1 with SHA-512 or pure Ed448 (OID 1.3.101.113), at most 1,600
+    /// bytes per certificate, and sets TLS 1.3 extended key usages on leaf
+    /// certificates (serverAuth for SECC/CPO, clientAuth for MO/OEM).
+    /// </para>
+    /// <para>
+    /// Both editions share the same domain hierarchy: a DomainComponent first
+    /// in every subject, saying the domain; at most two sub-CAs below a root,
+    /// the first of path length 1, the second 0; basic constraints and key
+    /// usage critical; key identifiers; and below a root the CRL and the OCSP
+    /// responder - no alternative names, and no embedded signed certificate
     /// timestamps.
     /// </para>
     /// <para>
-    /// | Certificate | Profile | Domain | Key usage |
-    /// |---|---|---|---|
-    /// | V2G, MO or OEM root CA | root CA | V2G, MO, OEM | keyCertSign, cRLSign |
-    /// | sub-CA | sub-CA | V2G (a CPO's), MO, OEM, CPS | keyCertSign, cRLSign |
-    /// | SECC certificate | server | CPO | digitalSignature, keyAgreement |
-    /// | contract certificate | client | MO | digitalSignature, nonRepudiation, keyEncipherment, keyAgreement |
-    /// | OEM provisioning certificate | client | OEM | digitalSignature, keyAgreement |
-    /// | CPS certificate | client | CPS | digitalSignature |
+    /// | Certificate | Profile | Domain | Key usage (ECDSA) | Key usage (Ed448) |
+    /// |---|---|---|---|---|
+    /// | V2G, MO or OEM root CA | root CA | V2G, MO, OEM | keyCertSign, cRLSign | keyCertSign, cRLSign |
+    /// | sub-CA | sub-CA | V2G (a CPO's), MO, OEM, CPS | keyCertSign, cRLSign | keyCertSign, cRLSign |
+    /// | SECC certificate | server | CPO | digitalSignature, keyAgreement | digitalSignature |
+    /// | contract certificate | client | MO | digitalSignature, nonRepudiation, keyEncipherment, keyAgreement | digitalSignature, nonRepudiation |
+    /// | OEM provisioning certificate | client | OEM | digitalSignature, keyAgreement | digitalSignature |
+    /// | CPS certificate | client | CPS | digitalSignature | digitalSignature |
     /// </para>
     /// <para>
-    /// Below a CA of ISO 15118 only certificates of ISO 15118 are signed, and
-    /// a certificate of ISO 15118 only below one: a chain is of the one or of
-    /// the other. A sub-CA below a V2G root may be of any domain but CPO; below
-    /// any other CA, of the domain of its CA. A SECC certificate stands below
-    /// a CA of the domain V2G, every other below one of its own domain.
+    /// A chain is either plain X.509, ISO 15118-2, or ISO 15118-20: never a
+    /// mix of them. A sub-CA below a V2G root may be of any domain but CPO;
+    /// below any other CA, of the domain of its CA. A SECC certificate stands
+    /// below a CA of the domain V2G, every other below one of its own domain.
     /// </para>
     /// </remarks>
     public static class ISO15118
@@ -109,6 +134,17 @@ namespace cloud.charging.open.PKI.Issuance
         public const Int32   MaxCertificateSize    = 800;
 
         /// <summary>
+        /// The largest certificate ISO 15118-2 carries: 800 bytes.
+        /// </summary>
+        public const Int32   MaxCertificateSizeV2  = 800;
+
+        /// <summary>
+        /// The largest certificate ISO 15118-20 carries: its EXI schema allows
+        /// up to 1,600 bytes per certificate to accommodate secp521r1 and Ed448.
+        /// </summary>
+        public const Int32   MaxCertificateSizeV20 = 1600;
+
+        /// <summary>
         /// The DomainComponent of a distinguished name, RFC 4519.
         /// </summary>
         public const String  DomainComponentOID    = "0.9.2342.19200300.100.1.25";
@@ -119,7 +155,74 @@ namespace cloud.charging.open.PKI.Issuance
         public static KeyAlgorithm KeyAlgorithm
             => Issuance.KeyAlgorithm.ECC_P256;
 
+        /// <summary>
+        /// The keys ISO 15118-20 allows: ECDSA on secp521r1 and pure Ed448.
+        /// </summary>
+        public static readonly IReadOnlyList<KeyAlgorithm> V20KeyAlgorithms
+            = [ Issuance.KeyAlgorithm.ECC_P521, Issuance.KeyAlgorithm.Ed448 ];
+
+        /// <summary>
+        /// The largest certificate size for the given edition of ISO 15118.
+        /// </summary>
+        public static Int32 MaxSizeOf(ISO15118Version Version)
+            => Version == ISO15118Version.V20
+                   ? MaxCertificateSizeV20
+                   : MaxCertificateSizeV2;
+
+        /// <summary>
+        /// The key algorithms allowed for the given edition of ISO 15118.
+        /// </summary>
+        public static IReadOnlyList<KeyAlgorithm> AllowedKeys(ISO15118Version Version)
+            => Version == ISO15118Version.V20
+                   ? V20KeyAlgorithms
+                   : [ Issuance.KeyAlgorithm.ECC_P256 ];
+
+        /// <summary>
+        /// The default key algorithm for the given edition of ISO 15118.
+        /// </summary>
+        public static KeyAlgorithm DefaultKey(ISO15118Version Version)
+            => Version == ISO15118Version.V20
+                   ? Issuance.KeyAlgorithm.ECC_P521
+                   : Issuance.KeyAlgorithm.ECC_P256;
+
+        /// <summary>
+        /// Whether the given key algorithm is allowed by the given edition of ISO 15118.
+        /// </summary>
+        public static Boolean IsKeyAllowed(ISO15118Version Version, KeyAlgorithm Algorithm)
+            => Version == ISO15118Version.V20
+                   ? Algorithm == Issuance.KeyAlgorithm.ECC_P521 || Algorithm == Issuance.KeyAlgorithm.Ed448
+                   : Algorithm == Issuance.KeyAlgorithm.ECC_P256;
+
         #region AsText / TryParse
+
+        /// <summary>
+        /// "15118-2" or "15118-20": as the JSON API writes the edition.
+        /// </summary>
+        public static String AsText(this ISO15118Version Version)
+            => Version == ISO15118Version.V20 ? "15118-20" : "15118-2";
+
+        /// <summary>
+        /// "ISO 15118-2" or "ISO 15118-20": as prose writes the edition.
+        /// </summary>
+        public static String DisplayName(this ISO15118Version Version)
+            => Version == ISO15118Version.V20 ? "ISO 15118-20" : "ISO 15118-2";
+
+        /// <summary>
+        /// Parse an ISO 15118 edition ("15118-2", "ISO 15118-2", "2", "15118-20", "ISO 15118-20", "20").
+        /// </summary>
+        public static Boolean TryParseVersion(String?                                   Text,
+                                              [NotNullWhen(true)] out ISO15118Version?  Version)
+        {
+
+            Version = Text?.Trim().ToLowerInvariant() switch {
+                          "15118-2"  or "iso 15118-2"  or "iso-15118-2"  or "2"  or "v2"   => ISO15118Version.V2,
+                          "15118-20" or "iso 15118-20" or "iso-15118-20" or "20" or "v20"  => ISO15118Version.V20,
+                          _                                                                 => null
+                      };
+
+            return Version is not null;
+
+        }
 
         /// <summary>
         /// "V2G", "CPO", "MO", "OEM", "CPS": as the DomainComponent, and the
@@ -257,22 +360,56 @@ namespace cloud.charging.open.PKI.Issuance
 
         #endregion
 
-        #region KeyUsageOf(Profile, Domain)
+        #region KeyUsageOf(Profile, Domain, Algorithm)
 
         /// <summary>
         /// What the key of a certificate of the given profile and domain may
-        /// be used for.
+        /// be used for. Pure Ed448 is a signature-only algorithm (RFC 8410,
+        /// section 5), so Ed448 leaf certificates omit keyAgreement and
+        /// keyEncipherment.
         /// </summary>
-        public static X509KeyUsageFlags KeyUsageOf(CertificateProfile Profile, V2GDomain Domain)
+        public static X509KeyUsageFlags KeyUsageOf(CertificateProfile  Profile,
+                                                   V2GDomain           Domain,
+                                                   KeyAlgorithm?       Algorithm = null)
+        {
 
-            => Profile.IsCA()
-                   ? X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign
-                   : Domain switch {
-                         V2GDomain.MO   => X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation |
-                                           X509KeyUsageFlags.KeyEncipherment  | X509KeyUsageFlags.KeyAgreement,
-                         V2GDomain.CPS  => X509KeyUsageFlags.DigitalSignature,
-                         _              => X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyAgreement
-                     };
+            if (Profile.IsCA())
+                return X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign;
+
+            if (Algorithm?.IsEd448 == true)
+                return Domain == V2GDomain.MO
+                           ? X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation
+                           : X509KeyUsageFlags.DigitalSignature;
+
+            return Domain switch {
+                       V2GDomain.MO   => X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.NonRepudiation |
+                                         X509KeyUsageFlags.KeyEncipherment  | X509KeyUsageFlags.KeyAgreement,
+                       V2GDomain.CPS  => X509KeyUsageFlags.DigitalSignature,
+                       _              => X509KeyUsageFlags.DigitalSignature | X509KeyUsageFlags.KeyAgreement
+                   };
+
+        }
+
+        /// <summary>
+        /// Extended key usage OIDs for an ISO 15118 certificate: none for
+        /// ISO 15118-2 (or CAs / CPS), and TLS 1.3 serverAuth / clientAuth for
+        /// ISO 15118-20 leaf certificates.
+        /// </summary>
+        public static IReadOnlyList<System.Security.Cryptography.Oid> ExtendedKeyUsageOf(CertificateProfile  Profile,
+                                                                                         V2GDomain           Domain,
+                                                                                         ISO15118Version     Version)
+        {
+
+            if (Version != ISO15118Version.V20 || Profile.IsCA())
+                return [];
+
+            return Domain switch {
+                       V2GDomain.CPO                  => [ new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.1", "Server Authentication") ],
+                       V2GDomain.MO or V2GDomain.OEM  => [ new System.Security.Cryptography.Oid("1.3.6.1.5.5.7.3.2", "Client Authentication") ],
+                       _                              => []
+                   };
+
+        }
 
         #endregion
 

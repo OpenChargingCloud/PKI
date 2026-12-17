@@ -64,6 +64,9 @@ namespace cloud.charging.open.PKI.Tests
         [TearDown]
         public void TearDown()
         {
+            store?.Dispose();
+            store = null;
+
             try
             {
                 if (Directory.Exists(directory))
@@ -105,6 +108,49 @@ namespace cloud.charging.open.PKI.Tests
 
             using var leaf  = Store.Load(Leaf.Id)!;
             using var root  = Store.Load(Root.Id)!;
+
+            // .NET's X509Chain (SChannel / OpenSSL wrapper) does not verify
+            // Ed448 signatures on Windows yet; verify each link via BouncyCastle.
+            if (leaf.PublicKey.Oid.Value == KeyAlgorithm.Ed448OID ||
+                root.PublicKey.Oid.Value == KeyAlgorithm.Ed448OID)
+            {
+
+                var links = Store.Chain(Leaf.Id).Select(one => Store.Load(one.Id)!).ToList();
+
+                try
+                {
+                    if (links.Count == 0 || !links[^1].RawData.AsSpan().SequenceEqual(root.RawData))
+                    {
+                        Problems = "The chain does not end at the expected root.";
+                        return false;
+                    }
+
+                    for (var i = 0; i < links.Count - 1; i++)
+                    {
+                        if (!BouncyCrypto.VerifyCertificateSignature(links[i], links[i + 1]))
+                        {
+                            Problems = $"Signature at chain index {i} did not verify.";
+                            return false;
+                        }
+                    }
+
+                    if (!BouncyCrypto.VerifyCertificateSignature(links[^1], links[^1]))
+                    {
+                        Problems = "Root self-signature did not verify.";
+                        return false;
+                    }
+
+                    Problems = "";
+                    return true;
+                }
+                finally
+                {
+                    foreach (var one in links)
+                        one.Dispose();
+                }
+
+            }
+
             using var chain = new X509Chain();
 
             chain.ChainPolicy.TrustMode          = X509ChainTrustMode.CustomRootTrust;

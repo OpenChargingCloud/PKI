@@ -66,7 +66,13 @@ export type CertificateStore = NodeCertificateStore<CertificateKind>;
 export type CertificateProfile = 'rootCA' | 'subCA' | 'server' | 'client';
 
 /**
- * The domain of a certificate of ISO 15118-2 - Plug & Charge - as the DomainComponent of its subject says it:
+ * Which edition of ISO 15118 a Plug & Charge certificate belongs to:
+ * ISO 15118-2 (secp256r1, 800 bytes) or ISO 15118-20 (secp521r1 or Ed448, 1,600 bytes).
+ */
+export type ISO15118Version = '15118-2' | '15118-20';
+
+/**
+ * The domain of a certificate of ISO 15118 - Plug & Charge - as the DomainComponent of its subject says it:
  * V2G for the V2G root and a CPO's sub-CAs, CPO for the SECC certificate, MO, OEM and CPS for their roots, sub-CAs and certificates.
  */
 export type V2GDomain = 'V2G' | 'CPO' | 'MO' | 'OEM' | 'CPS';
@@ -108,6 +114,8 @@ export interface PKICertificate {
     revocationReason:         RevocationReason | null;
     /** Its domain, where it is a certificate of ISO 15118; null where it is none. */
     v2g:                      V2GDomain | null;
+    /** Its ISO 15118 edition ("15118-2" or "15118-20"); null where it is none. */
+    v2gVersion?:              ISO15118Version | null;
 }
 
 /** One certificate, as its details show it. */
@@ -116,7 +124,7 @@ export interface PKICertificateDetails extends PKICertificate {
     /** The certificate and the sub-CAs above it, without the root: what a server or a client presents. */
     chainPem:               string;
     /** The certificate and every CA above it, up to its root. */
-    chain:                  { id: string; commonName: string; profile: CertificateProfile; v2g: V2GDomain | null }[];
+    chain:                  { id: string; commonName: string; profile: CertificateProfile; v2g: V2GDomain | null; v2gVersion?: ISO15118Version | null }[];
     /** How many it signed itself, and how many are below it all the way down. */
     issuedCount:            number;
     belowCount:             number;
@@ -278,6 +286,8 @@ export interface NewRootCA {
     keyPassword:   string | null;
     /** The domain of a root or a sub-CA of ISO 15118; null for none. */
     v2g:           V2GDomain | null;
+    /** The edition of ISO 15118 ("15118-2" or "15118-20"); null for none. */
+    v2gVersion?:   ISO15118Version | null;
 }
 
 /** A new sub-CA, below a CA of this PKI - with the password of that CA's key, where it has one. */
@@ -298,6 +308,8 @@ export interface NewCertificate {
     subjectAlternativeNames:  string[];
     /** The domain of a certificate of ISO 15118 - CPO for a SECC certificate, MO, OEM, CPS; null for none. */
     v2g:                      V2GDomain | null;
+    /** The edition of ISO 15118 ("15118-2" or "15118-20"); null for none. */
+    v2gVersion?:              ISO15118Version | null;
 }
 
 /** A certificate for the key of a CSR. */
@@ -311,6 +323,7 @@ export interface CSRSigning {
     takeSubjectAlternativeNames:  boolean;
     pathLength:                   number | null;
     v2g:                          V2GDomain | null;
+    v2gVersion?:                  ISO15118Version | null;
 }
 
 /** What a CSR says, before anything is signed. */

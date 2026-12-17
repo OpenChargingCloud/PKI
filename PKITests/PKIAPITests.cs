@@ -622,6 +622,104 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region AV2G20PKIIsMadeOverTheAPI()
+
+        /// <summary>
+        /// ISO 15118-20 over the JSON API: an Ed448 root CA, a sub-CA and SECC
+        /// certificate inheriting edition and key algorithm, default secp521r1
+        /// when no key is given, private key download, and refusal of bad
+        /// versions, disallowed keys and mixed editions.
+        /// </summary>
+        [Test]
+        public async Task AV2G20PKIIsMadeOverTheAPI()
+        {
+
+            await TestPorts.StartedOnFreshPorts(PKIFrom);
+
+            using var admin     = await SignedInAs(User_Id.Parse("admin20"),     "systemadmin");
+            using var registrar = await SignedInAs(User_Id.Parse("registrar20"), "registrar");
+
+            // Default key for ISO 15118-20 root without keyAlgorithm is ecc-p521
+            var (status, p521Root) = await Post(admin, "api/v1/pki/rootCAs", new {
+                                         subject    = new { commonName = "V2G-20 P521 Root", country = "DE" },
+                                         v2g        = "V2G",
+                                         v2gVersion = "15118-20"
+                                     });
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), p521Root.ToString());
+
+            // Explicit Ed448 ISO 15118-20 chain where sub-CA and SECC inherit edition and Ed448 key
+            (status, var root) = await Post(admin, "api/v1/pki/rootCAs", new {
+                                     subject      = new { commonName = "V2G-20 Ed448 Root", country = "DE" },
+                                     v2g          = "V2G",
+                                     v2gVersion   = "15118-20",
+                                     keyAlgorithm = "ed448"
+                                 });
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), root.ToString());
+
+            (status, var sub1) = await Post(admin, "api/v1/pki/subCAs", new {
+                                     issuer  = root["id"]!.Value<String>(),
+                                     subject = new { commonName = "CPO-20 Sub-CA 1" },
+                                     v2g     = "V2G"
+                                 });
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), sub1.ToString());
+
+            (status, var secc) = await Post(registrar, "api/v1/pki/certificates", new {
+                                     issuer    = sub1["id"]!.Value<String>(),
+                                     subject   = new { commonName = "DE*API*E20448*1" },
+                                     validDays = 60,
+                                     v2g       = "CPO"
+                                 });
+            Assert.That(status, Is.EqualTo(HttpStatusCode.Created), secc.ToString());
+
+            (status, var keyResp) = await Get(registrar, $"api/v1/pki/certificates/{secc["id"]}/key");
+            Assert.That(status, Is.EqualTo(HttpStatusCode.OK), keyResp.ToString());
+
+            // Refusals: unknown version, P-256 key, and 15118-2 below 15118-20 CA
+            (var badVerStatus, _)  = await Post(admin, "api/v1/pki/rootCAs", new {
+                                         subject    = new { commonName = "Bad Ver Root" },
+                                         v2g        = "V2G",
+                                         v2gVersion = "15118-99"
+                                     });
+            (var badKeyStatus, _)  = await Post(registrar, "api/v1/pki/certificates", new {
+                                         issuer       = sub1["id"]!.Value<String>(),
+                                         subject      = new { commonName = "DE*API*BADKEY*1" },
+                                         v2g          = "CPO",
+                                         keyAlgorithm = "ecc-p256"
+                                     });
+            (var mixedStatus, _)   = await Post(registrar, "api/v1/pki/certificates", new {
+                                         issuer     = sub1["id"]!.Value<String>(),
+                                         subject    = new { commonName = "DE*API*MIXED*1" },
+                                         v2g        = "CPO",
+                                         v2gVersion = "15118-2"
+                                     });
+
+            Assert.Multiple(() => {
+                Assert.That(p521Root["keyAlgorithm"]!.Value<String>(),  Is.EqualTo("ecc-p521"));
+                Assert.That(p521Root["v2gVersion"]!.Value<String>(),    Is.EqualTo("15118-20"));
+
+                Assert.That(root["keyAlgorithm"]!.Value<String>(),      Is.EqualTo("ed448"));
+                Assert.That(root["v2gVersion"]!.Value<String>(),        Is.EqualTo("15118-20"));
+
+                Assert.That(sub1["keyAlgorithm"]!.Value<String>(),      Is.EqualTo("ed448"), "sub-CA inherits Ed448 key");
+                Assert.That(sub1["v2gVersion"]!.Value<String>(),        Is.EqualTo("15118-20"));
+
+                Assert.That(secc["profile"]!.Value<String>(),           Is.EqualTo("server"));
+                Assert.That(secc["v2g"]!.Value<String>(),               Is.EqualTo("CPO"));
+                Assert.That(secc["v2gVersion"]!.Value<String>(),        Is.EqualTo("15118-20"));
+                Assert.That(secc["keyAlgorithm"]!.Value<String>(),      Is.EqualTo("ed448"), "SECC inherits Ed448 key");
+                Assert.That(secc["chain"]!.Select(one => one["v2gVersion"]!.Value<String>()),
+                            Is.EqualTo(new[] { "15118-20", "15118-20", "15118-20" }));
+                Assert.That(keyResp["privateKey"]!.Value<String>(),     Does.StartWith("-----BEGIN PRIVATE KEY-----"));
+
+                Assert.That(badVerStatus,                               Is.EqualTo(HttpStatusCode.BadRequest));
+                Assert.That(badKeyStatus,                               Is.EqualTo(HttpStatusCode.BadRequest));
+                Assert.That(mixedStatus,                                Is.EqualTo(HttpStatusCode.BadRequest));
+            });
+
+        }
+
+        #endregion
+
         #region AnybodyAsksWhetherACertificateWasRevoked()
 
         /// <summary>

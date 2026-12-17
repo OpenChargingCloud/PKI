@@ -633,6 +633,40 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region PkiShowDisplaysISO15118EditionAndDomain()
+
+        /// <summary>
+        /// 'pkiShow' names the ISO 15118 edition and domain for ISO 15118-2
+        /// and ISO 15118-20 certificates, beside their key algorithm.
+        /// </summary>
+        [Test]
+        public async Task PkiShowDisplaysISO15118EditionAndDomain()
+        {
+
+            PKIFrom();
+
+            using var cli = new PKICLI(pki!);
+
+            Assert.That(pki!.Store.TryCreateRootCA(new SubjectName("V2G-2 Root"), KeyAlgorithm.ECC_P256, 365, null, null, null,
+                                                   out var v2Root, out var error, out _, V2GDomain.V2G, ISO15118Version.V2), Is.True, error);
+            Assert.That(pki.Store.TryCreateRootCA(new SubjectName("V2G-20 Root"), KeyAlgorithm.Ed448, 365, null, null, null,
+                                                  out var v20Root, out error, out _, V2GDomain.V2G, ISO15118Version.V20), Is.True, error);
+            Assert.That(pki.Store.TryIssue(v20Root!.Id, null, CertificateProfile.Server, new SubjectName("DE*CLI*E20*1"), KeyAlgorithm.Ed448, 60, [], null, null, null,
+                                           out var secc, out error, out _, V2GDomain.CPO), Is.True, error);
+
+            var v2Lines   = await Run(cli, $"pkiShow {v2Root!.Id[..12]}");
+            var v20Lines  = await Run(cli, $"pkiShow {secc!.Id[..12]}");
+
+            Assert.Multiple(() => {
+                Assert.That(v2Lines,  Has.Some.EqualTo("  ISO 15118    ISO 15118-2, domain V2G"));
+                Assert.That(v20Lines, Has.Some.EqualTo("  ISO 15118    ISO 15118-20, domain CPO"));
+                Assert.That(v20Lines, Has.Some.Contains("  key          ed448,"));
+            });
+
+        }
+
+        #endregion
+
     }
 
 }

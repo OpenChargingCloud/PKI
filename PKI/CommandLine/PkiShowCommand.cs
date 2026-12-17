@@ -102,6 +102,9 @@ namespace cloud.charging.open.PKI.CommandLine
                               $"  key          {certificate.KeyAlgorithm}, {key}"
                           };
 
+            if (certificate.V2G is V2GDomain v2g)
+                lines.Add($"  ISO 15118    {(certificate.V2GVersion ?? ISO15118Version.V2).DisplayName()}, domain {v2g.AsText()}");
+
             if (certificate.SubjectAlternativeNames.Count > 0)
                 lines.Add($"  names        {String.Join(", ", certificate.SubjectAlternativeNames)}");
 

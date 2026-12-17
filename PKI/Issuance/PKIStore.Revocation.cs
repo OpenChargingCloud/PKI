@@ -128,17 +128,27 @@ namespace cloud.charging.open.PKI.Issuance
         public static readonly TimeSpan  OCSPReuse                = TimeSpan.FromMinutes(10);
 
         /// <summary>
+        /// How many cached OCSP responses are kept in memory at most, so that
+        /// a public responder never grows without bound within <see cref="OCSPReuse"/>.
+        /// </summary>
+        public const   Int32     MaxCachedOCSPAnswers     = 4096;
+
+        /// <summary>
         /// How long before a CRL or a responder of a CA with a password runs
         /// out it is said in the log, every time the PKI looks.
         /// </summary>
         public static readonly TimeSpan  RevocationWarning        = TimeSpan.FromDays(3);
 
+        private readonly Object                                                                 ocspGate        = new();
         private readonly Dictionary<String, RevokedCertificate>                                 revoked         = new (StringComparer.OrdinalIgnoreCase);
-        private readonly Dictionary<String, (X509Certificate2 Certificate, AsymmetricAlgorithm Key)>  responders  = new (StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<(String IssuerId, String SerialNumber), RevokedCertificate> revokedBySerial = new();
+        private readonly Dictionary<String, (X509Certificate2 Certificate, SigningKey Key)>           responders  = new (StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<String, (Byte[] NameHash, Byte[] KeyHash)>                  caHashes        = new (StringComparer.OrdinalIgnoreCase);
         private readonly Dictionary<String, (Byte[] Response, DateTimeOffset ProducedAt)>       ocspAnswers     = new (StringComparer.Ordinal);
+        private readonly Queue<(String Key, DateTimeOffset ProducedAt)>                         ocspOrder       = new();
         private readonly Dictionary<String, HashSet<String>>                                    loggedSerials   = new (StringComparer.OrdinalIgnoreCase);
         private          Int64                                                                  indexedEntries;
+        private          Int64                                                                  ocspGeneration;
 
         #endregion
 
@@ -163,6 +173,18 @@ namespace cloud.charging.open.PKI.Issuance
         /// - for the log.
         /// </summary>
         public Action<String>?       OnWarning   { get; set; }
+
+        /// <summary>
+        /// How many signed OCSP responses are currently cached for reuse.
+        /// </summary>
+        public Int32                 CachedOCSPAnswerCount
+        {
+            get
+            {
+                lock (ocspGate)
+                    return ocspAnswers.Count;
+            }
+        }
 
         #endregion
 
@@ -320,7 +342,7 @@ namespace cloud.charging.open.PKI.Issuance
 
                 using var issuerCertificate  = Load(issuer.Id)!;
                 var keyPEM                   = PrivateKeyPEM(issuer.Id);
-                AsymmetricAlgorithm? issuerKey = null;
+                SigningKey? issuerKey        = null;
 
                 if (keyPEM is not null &&
                     !TryLoadKey(keyPEM, issuerCertificate.PublicKey, IssuerKeyPassword, out issuerKey, out var keyError))
@@ -345,11 +367,13 @@ namespace cloud.charging.open.PKI.Issuance
                                          RevokedBy:     RevokedBy
                                      );
 
-                    revoked[certificate.Id] = revocation;
+                    revoked[certificate.Id]                                    = revocation;
+                    revokedBySerial[(revocation.IssuerId, revocation.SerialNumber)] = revocation;
 
                     if (!TryWriteRevoked(out var writeError))
                     {
                         revoked.Remove(certificate.Id);
+                        revokedBySerial.Remove((revocation.IssuerId, revocation.SerialNumber));
                         NotSaved = true;
                         Error    = $"Nothing was revoked: '{RevokedFile}' could not be written - {writeError}";
                         return false;
@@ -366,7 +390,7 @@ namespace cloud.charging.open.PKI.Issuance
                     // next start reads.
                     TryWriteIndex(out _);
 
-                    ocspAnswers.Clear();
+                    ClearOCSPCache();
 
                     var problems = issuerKey is null
                                        ? [ $"The private key of the {issuer.Profile.InWords()} '{issuer.CommonName}' is not in this PKI, so its CRL does not say so - only its OCSP responder, where it has one." ]
@@ -562,17 +586,21 @@ namespace cloud.charging.open.PKI.Issuance
         public Byte[] AnswerOCSP(ReadOnlyMemory<Byte> Request)
         {
 
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref disposed), this);
+
             if (!OCSP.TryParseRequest(Request, out var request, out _))
                 return OCSP.ErrorResponse(OCSPResponseStatus.MalformedRequest);
+
+            var now = timeProvider.GetUtcNow();
+
+            #region The one CA the request asks about
+
+            IssuedCertificate? ca = null;
 
             lock (gate)
             {
 
-                var now = timeProvider.GetUtcNow();
-
-                #region The one CA the request asks about
-
-                IssuedCertificate? ca = null;
+                ObjectDisposedException.ThrowIf(disposed, this);
 
                 foreach (var certID in request.Certificates)
                 {
@@ -586,61 +614,184 @@ namespace cloud.charging.open.PKI.Issuance
 
                 }
 
-                #endregion
+            }
 
-                var reuse = request.Nonce is null && request.Certificates.Count == 1
-                                ? $"{ca!.Id}|{request.Certificates[0].HashAlgorithm}|{request.Certificates[0].SerialNumber}"
-                                : null;
+            #endregion
 
-                if (reuse is not null &&
-                    ocspAnswers.TryGetValue(reuse, out var answered) &&
-                    now - answered.ProducedAt < OCSPReuse)
+            var reuse = request.Nonce is null && request.Certificates.Count == 1
+                            ? $"{ca!.Id}|{request.Certificates[0].HashAlgorithm}|{request.Certificates[0].SerialNumber}"
+                            : null;
+
+            if (reuse is not null)
+            {
+                lock (ocspGate)
                 {
-                    return answered.Response;
+                    ObjectDisposedException.ThrowIf(disposed, this);
+
+                    if (ocspAnswers.TryGetValue(reuse, out var answered))
+                    {
+                        var age = now - answered.ProducedAt;
+                        if (age >= TimeSpan.Zero && age < OCSPReuse)
+                            return answered.Response;
+                    }
+                }
+            }
+
+            #region Look up revocation and issuance state under gate (without holding gate while signing)
+
+            var statuses = new List<(OCSPCertID CertID, OCSPCertStatus Status, DateTimeOffset? RevokedAt, X509RevocationReason? Reason)>(request.Certificates.Count);
+            Int64 generation;
+
+            lock (gate)
+            {
+
+                ObjectDisposedException.ThrowIf(disposed, this);
+
+                generation = Volatile.Read(ref ocspGeneration);
+
+                var signed = SignedBy(ca!.Id);
+
+                foreach (var certID in request.Certificates)
+                {
+                    if (revokedBySerial.TryGetValue((ca.Id, certID.SerialNumber), out var revocation))
+                        statuses.Add((certID, OCSPCertStatus.Revoked, revocation.RevokedAt, revocation.Reason));
+                    else
+                        statuses.Add((certID,
+                                      signed.Contains(certID.SerialNumber) ? OCSPCertStatus.Good : OCSPCertStatus.Unknown,
+                                      null, null));
                 }
 
-                var responder = ResponderKeyOf(ca!.Id);
+            }
+
+            #endregion
+
+            #region Sign with the responder and cache known single-certificate answers under ocspGate
+
+            lock (ocspGate)
+            {
+
+                ObjectDisposedException.ThrowIf(disposed, this);
+
+                var responder = ResponderKeyOf(ca.Id);
 
                 if (responder is null || now.UtcDateTime > responder.Value.Certificate.NotAfter.ToUniversalTime())
                     return OCSP.ErrorResponse(OCSPResponseStatus.TryLater);
 
-                var signed      = SignedBy(ca.Id);
-                var nextUpdate  = Min(now + OCSPValidity, new DateTimeOffset(responder.Value.Certificate.NotAfter.ToUniversalTime(), TimeSpan.Zero));
-                var responses   = new List<OCSPSingleResponse>();
+                var nextUpdate = Min(now + OCSPValidity, new DateTimeOffset(responder.Value.Certificate.NotAfter.ToUniversalTime(), TimeSpan.Zero));
+                var responses  = new List<OCSPSingleResponse>(statuses.Count);
 
-                foreach (var certID in request.Certificates)
+                foreach (var one in statuses)
+                    responses.Add(new OCSPSingleResponse(one.CertID, one.Status, one.RevokedAt, one.Reason, now, nextUpdate));
+
+                var response = responder.Value.Key.Ed448Key is { } ed448Key
+                                   ? OCSP.Response(responses,
+                                                   request.Nonce,
+                                                   responder.Value.Certificate,
+                                                   BouncyCrypto.Ed448AlgorithmIdentifier,
+                                                   tbs => BouncyCrypto.SignEd448(ed448Key, tbs),
+                                                   now)
+                                   : OCSP.Response(responses,
+                                                   request.Nonce,
+                                                   responder.Value.Certificate,
+                                                   responder.Value.Key.NetKey!,
+                                                   KeyAlgorithm.Of(responder.Value.Certificate.PublicKey)?.Hash ?? HashAlgorithmName.SHA256,
+                                                   now);
+
+                // Cache only certificates this CA actually knows (good or revoked)
+                // and only if no revocation/rotation happened mid-flight: random
+                // unknown serial probes must not fill or evict the cache.
+                if (reuse is not null &&
+                    responses[0].Status != OCSPCertStatus.Unknown &&
+                    generation == ocspGeneration)
                 {
-
-                    var revocation = revoked.Values.FirstOrDefault(one => one.IssuerId == ca.Id && one.SerialNumber == certID.SerialNumber);
-
-                    responses.Add(revocation is not null
-                                      ? new OCSPSingleResponse(certID, OCSPCertStatus.Revoked, revocation.RevokedAt, revocation.Reason, now, nextUpdate)
-                                      : new OCSPSingleResponse(certID,
-                                                               signed.Contains(certID.SerialNumber) ? OCSPCertStatus.Good : OCSPCertStatus.Unknown,
-                                                               null, null, now, nextUpdate));
-
-                }
-
-                var response = OCSP.Response(responses, request.Nonce, responder.Value.Certificate, responder.Value.Key,
-                                             KeyAlgorithm.Of(responder.Value.Certificate.PublicKey)?.Hash ?? HashAlgorithmName.SHA256,
-                                             now);
-
-                if (reuse is not null)
-                {
-
-                    // Old answers out, so that whoever asks about every serial
-                    // there is does not fill the memory.
-                    foreach (var old in ocspAnswers.Where(one => now - one.Value.ProducedAt >= OCSPReuse).Select(one => one.Key).ToList())
-                        ocspAnswers.Remove(old);
-
-                    ocspAnswers[reuse] = (response, now);
-
+                    CacheOCSPAnswer(reuse, response, now);
                 }
 
                 return response;
 
             }
 
+            #endregion
+
+        }
+
+        /// <summary>
+        /// Store one OCSP answer, evicting expired entries and keeping the
+        /// cache within <see cref="MaxCachedOCSPAnswers"/>. Called under
+        /// <see cref="ocspGate"/>.
+        /// </summary>
+        private void CacheOCSPAnswer(String          Key,
+                                     Byte[]          Response,
+                                     DateTimeOffset  Now)
+        {
+
+            while (ocspOrder.TryPeek(out var head))
+            {
+                var isCurrent = ocspAnswers.TryGetValue(head.Key, out var current) && current.ProducedAt == head.ProducedAt;
+                var isExpired = Now - head.ProducedAt >= OCSPReuse || Now < head.ProducedAt;
+
+                if (!isCurrent)
+                {
+                    ocspOrder.Dequeue();
+                    continue;
+                }
+
+                if (isExpired)
+                {
+                    ocspOrder.Dequeue();
+                    ocspAnswers.Remove(head.Key);
+                    continue;
+                }
+
+                break;
+            }
+
+            if (!ocspAnswers.ContainsKey(Key))
+            {
+                while (ocspAnswers.Count >= MaxCachedOCSPAnswers && ocspOrder.TryDequeue(out var oldest))
+                {
+                    if (ocspAnswers.TryGetValue(oldest.Key, out var current) && current.ProducedAt == oldest.ProducedAt)
+                        ocspAnswers.Remove(oldest.Key);
+                }
+            }
+
+            ocspAnswers[Key] = (Response, Now);
+            ocspOrder.Enqueue((Key, Now));
+
+        }
+
+        private void ClearOCSPCache()
+        {
+            lock (ocspGate)
+            {
+                ocspGeneration++;
+                ocspAnswers.Clear();
+                ocspOrder.Clear();
+            }
+        }
+
+        /// <summary>
+        /// Release every cached OCSP responder certificate and key and clear
+        /// the OCSP response cache. Called under <see cref="gate"/> from
+        /// <see cref="Dispose"/>.
+        /// </summary>
+        private void DisposeRevocation()
+        {
+            lock (ocspGate)
+            {
+
+                foreach (var responder in responders.Values)
+                {
+                    responder.Certificate.Dispose();
+                    responder.Key.Dispose();
+                }
+
+                responders.Clear();
+                ocspGeneration++;
+                ocspAnswers.Clear();
+                ocspOrder.Clear();
+
+            }
         }
 
         #endregion
@@ -654,11 +805,11 @@ namespace cloud.charging.open.PKI.Issuance
         /// Called under the lock.
         /// </summary>
         /// <returns>What could not be done, one sentence each.</returns>
-        private List<String> KeepRevocationFresh(IssuedCertificate    CA,
-                                                 X509Certificate2     CACertificate,
-                                                 AsymmetricAlgorithm  CAKey,
-                                                 Boolean              ForceCRL,
-                                                 TimeSpan?            Validity)
+        private List<String> KeepRevocationFresh(IssuedCertificate  CA,
+                                                 X509Certificate2   CACertificate,
+                                                 SigningKey         CAKey,
+                                                 Boolean            ForceCRL,
+                                                 TimeSpan?          Validity)
         {
 
             var problems  = new List<String>();
@@ -703,7 +854,7 @@ namespace cloud.charging.open.PKI.Issuance
         /// </summary>
         private Boolean TryWriteCRL(IssuedCertificate                 CA,
                                     X509Certificate2                  CACertificate,
-                                    AsymmetricAlgorithm               CAKey,
+                                    SigningKey                        CAKey,
                                     CRLInfo?                          Current,
                                     DateTimeOffset                    Now,
                                     TimeSpan                          Validity,
@@ -712,31 +863,44 @@ namespace cloud.charging.open.PKI.Issuance
 
             Error = null;
 
-            var builder = new CertificateRevocationListBuilder();
-
-            foreach (var revocation in revoked.Values.Where(one => one.IssuerId == CA.Id && one.NotAfter > Now).OrderBy(one => one.RevokedAt))
-                builder.AddEntry(Convert.FromHexString(revocation.SerialNumber),
-                                 revocation.RevokedAt,
-                                 // RFC 5280, section 5.3.1: "unspecified"
-                                 // is said by saying no reason at all.
-                                 revocation.Reason == X509RevocationReason.Unspecified ? null : revocation.Reason);
+            var entries     = revoked.Values.
+                                  Where  (one => one.IssuerId == CA.Id && one.NotAfter > Now).
+                                  OrderBy(one => one.RevokedAt).
+                                  ToList();
 
             var nextUpdate  = Min(Now + Validity, CA.NotAfter);
+            var crlNumber   = (Current?.Number ?? 0) + 1;
             var file        = CRLFile(CA.Id);
             var temporary   = file + ".tmp";
 
             try
             {
 
-                var crl = builder.Build(
+                Byte[] crl;
+
+                if (CAKey.Ed448Key is not null)
+                    crl = BouncyCrypto.BuildEd448CRL(CACertificate, CAKey.Ed448Key, entries, crlNumber, Now, nextUpdate);
+                else
+                {
+                    var builder = new CertificateRevocationListBuilder();
+
+                    foreach (var revocation in entries)
+                        builder.AddEntry(Convert.FromHexString(revocation.SerialNumber),
+                                         revocation.RevokedAt,
+                                         // RFC 5280, section 5.3.1: "unspecified"
+                                         // is said by saying no reason at all.
+                                         revocation.Reason == X509RevocationReason.Unspecified ? null : revocation.Reason);
+
+                    crl = builder.Build(
                               CACertificate.SubjectName,
-                              GeneratorFor(CAKey),
-                              (Current?.Number ?? 0) + 1,
+                              GeneratorFor(CAKey.NetKey!),
+                              crlNumber,
                               nextUpdate,
                               KeyAlgorithm.Of(CACertificate.PublicKey)?.Hash ?? HashAlgorithmName.SHA256,
-                              X509AuthorityKeyIdentifierExtension.CreateFromCertificate(CACertificate, includeKeyIdentifier: true, includeIssuerAndSerial: false),
+                              BouncyCrypto.AuthorityKeyIdentifierOf(CACertificate),
                               Now
                           );
+                }
 
                 System.IO.Directory.CreateDirectory(RevocationDirectory);
                 TryDelete(temporary);
@@ -791,41 +955,45 @@ namespace cloud.charging.open.PKI.Issuance
         /// </summary>
         private Boolean TryMakeResponder(IssuedCertificate                 CA,
                                          X509Certificate2                  CACertificate,
-                                         AsymmetricAlgorithm               CAKey,
+                                         SigningKey                        CAKey,
                                          DateTimeOffset                    Now,
                                          [NotNullWhen(false)] out String?  Error)
         {
 
             Error = null;
 
-            var algorithm  = KeyAlgorithm.Of(CACertificate.PublicKey) ?? KeyAlgorithm.ECC_P256;
-            var key        = algorithm.NewKey();
-            var name       = new X500DistinguishedNameBuilder();
+            var algorithm   = KeyAlgorithm.Of(CACertificate.PublicKey) ?? KeyAlgorithm.ECC_P256;
+            var key         = algorithm.NewSigningKey();
+            var publicKey   = key.CreatePublicKey();
+            var name        = new X500DistinguishedNameBuilder();
 
             name.AddCommonName($"{CA.CommonName} OCSP Responder");
 
-            var request    = NewRequest(name.Build(), new PublicKey(key), algorithm.Hash);
-
-            request.CertificateExtensions.Add(new X509BasicConstraintsExtension(false, false, 0, critical: true));
-            request.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, critical: true));
-            request.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([ new Oid(OCSP.OCSPSigningOID, "OCSP Signing") ], critical: false));
-            request.CertificateExtensions.Add(new X509Extension(OCSP.NoCheckOID, [ 0x05, 0x00 ], critical: false));
-            request.CertificateExtensions.Add(new X509SubjectKeyIdentifierExtension(request.PublicKey, critical: false));
-            request.CertificateExtensions.Add(X509AuthorityKeyIdentifierExtension.CreateFromCertificate(CACertificate, includeKeyIdentifier: true, includeIssuerAndSerial: false));
+            var extensions  = new List<X509Extension> {
+                                  new X509BasicConstraintsExtension(false, false, 0, critical: true),
+                                  new X509KeyUsageExtension(X509KeyUsageFlags.DigitalSignature, critical: true),
+                                  new X509EnhancedKeyUsageExtension([ new Oid(OCSP.OCSPSigningOID, "OCSP Signing") ], critical: false),
+                                  new X509Extension(OCSP.NoCheckOID, [ 0x05, 0x00 ], critical: false),
+                                  BouncyCrypto.SubjectKeyIdentifierOf(publicKey),
+                                  BouncyCrypto.AuthorityKeyIdentifierOf(CACertificate)
+                              };
 
             X509Certificate2 certificate;
 
             try
             {
-                certificate = request.Create(
+                certificate = CreateSignedCertificate(
+                                  name.Build(),
                                   CACertificate.SubjectName,
-                                  GeneratorFor(CAKey),
+                                  publicKey,
+                                  CAKey,
+                                  extensions,
                                   Now - ClockSkew,
                                   Min(Now + ResponderValidity, CA.NotAfter),
                                   NewSerialNumber()
                               );
             }
-            catch (CryptographicException e)
+            catch (Exception e) when (e is CryptographicException or Org.BouncyCastle.Security.SecurityUtilityException)
             {
                 key.Dispose();
                 Error = $"The OCSP responder of the {CA.Profile.InWords()} '{CA.CommonName}' could not be signed: {e.Message}";
@@ -879,8 +1047,21 @@ namespace cloud.charging.open.PKI.Issuance
                 return false;
             }
 
-            ForgetResponder(CA.Id);
-            responders[CA.Id] = (certificate, key);
+            lock (ocspGate)
+            {
+
+                if (responders.Remove(CA.Id, out var old))
+                {
+                    old.Certificate.Dispose();
+                    old.Key.Dispose();
+                }
+
+                responders[CA.Id] = (certificate, key);
+                ocspGeneration++;
+                ocspAnswers.Clear();
+                ocspOrder.Clear();
+
+            }
 
             return true;
 
@@ -891,9 +1072,9 @@ namespace cloud.charging.open.PKI.Issuance
         #region (private) Responders, CAs and serial numbers
 
         /// <summary>
-        /// The responder of a CA with its key, read once. Called under the lock.
+        /// The responder of a CA with its key, read once. Called under <see cref="ocspGate"/>.
         /// </summary>
-        private (X509Certificate2 Certificate, AsymmetricAlgorithm Key)? ResponderKeyOf(String CAId)
+        private (X509Certificate2 Certificate, SigningKey Key)? ResponderKeyOf(String CAId)
         {
 
             if (responders.TryGetValue(CAId, out var responder))
@@ -932,13 +1113,20 @@ namespace cloud.charging.open.PKI.Issuance
         private void ForgetResponder(String CAId)
         {
 
-            if (responders.Remove(CAId, out var old))
+            lock (ocspGate)
             {
-                old.Certificate.Dispose();
-                old.Key.Dispose();
-            }
 
-            ocspAnswers.Clear();
+                if (responders.Remove(CAId, out var old))
+                {
+                    old.Certificate.Dispose();
+                    old.Key.Dispose();
+                }
+
+                ocspGeneration++;
+                ocspAnswers.Clear();
+                ocspOrder.Clear();
+
+            }
 
         }
 
@@ -1088,7 +1276,8 @@ namespace cloud.charging.open.PKI.Issuance
                     continue;
                 }
 
-                revoked[revocation.Id] = revocation;
+                revoked[revocation.Id]                                       = revocation;
+                revokedBySerial[(revocation.IssuerId, revocation.SerialNumber)] = revocation;
 
                 if (certificates.TryGetValue(revocation.Id, out var certificate))
                     certificates[revocation.Id] = certificate with {
@@ -1161,6 +1350,7 @@ namespace cloud.charging.open.PKI.Issuance
                 foreach (var below in revoked.Values.Where(one => one.IssuerId == ca.Id).ToList())
                 {
                     revoked.Remove(below.Id);
+                    revokedBySerial.Remove((below.IssuerId, below.SerialNumber));
                     changed = true;
                 }
 
