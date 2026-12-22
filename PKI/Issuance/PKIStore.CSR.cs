@@ -147,10 +147,18 @@ namespace cloud.charging.open.PKI.Issuance
                 Request = new LoadedCSR(netRequest.SubjectName, netRequest.PublicKey, extensions);
                 return true;
             }
-            catch (Exception e) when (e is CryptographicException or ArgumentException)
+            // A signature of an algorithm .NET does not know - Ed448, but MD5 as
+            // well - is a NotSupportedException, and a point off its curve is a
+            // PlatformNotSupportedException on Windows.
+            catch (Exception e) when (e is CryptographicException or ArgumentException or NotSupportedException)
             {
 
-                if (BouncyCrypto.TryLoadCSR(text, SkipSignature, out var subject, out var publicKey, out var extensions, out var bcError))
+                String? bcError = null;
+
+                // Ed448 alone gets its second reading: what .NET refuses of any
+                // other key - a signature with MD5, say - stays refused.
+                if (BouncyCrypto.IsEd448CSR(text) &&
+                    BouncyCrypto.TryLoadCSR(text, SkipSignature, out var subject, out var publicKey, out var extensions, out bcError))
                 {
                     Request = new LoadedCSR(subject, publicKey, extensions);
                     return true;

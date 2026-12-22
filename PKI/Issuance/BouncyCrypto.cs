@@ -405,6 +405,27 @@ namespace cloud.charging.open.PKI.Issuance
         #region CSR loading and creation (Ed448)
 
         /// <summary>
+        /// Whether a PEM-encoded PKCS#10 CSR is one for an Ed448 key.
+        /// </summary>
+        internal static Boolean IsEd448CSR(String PEM)
+        {
+
+            if (!PemEncoding.TryFind(PEM, out var fields))
+                return false;
+
+            try
+            {
+                return new Pkcs10CertificationRequest(Convert.FromBase64String(PEM[fields.Base64Data])).
+                           GetCertificationRequestInfo().SubjectPublicKeyInfo.Algorithm.Algorithm.Id == KeyAlgorithm.Ed448OID;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+
+        }
+
+        /// <summary>
         /// Parse a PEM-encoded PKCS#10 CSR via BouncyCastle (used when .NET's
         /// <see cref="CertificateRequest.LoadSigningRequestPem"/> cannot decode
         /// an Ed448 request).
@@ -485,7 +506,9 @@ namespace cloud.charging.open.PKI.Issuance
                                  new Asn1SignatureFactory("Ed448", privateKey),
                                  X509Name.GetInstance(Subject.RawData),
                                  publicKey,
-                                 null
+                                 // RFC 2986, section 4.1: the attributes are
+                                 // there, even where there is none of them.
+                                 new DerSet()
                              );
 
             PrivateKeyPkcs8 = PrivateKeyInfoFactory.CreatePrivateKeyInfo(privateKey).GetDerEncoded();

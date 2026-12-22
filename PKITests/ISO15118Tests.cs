@@ -648,6 +648,60 @@ namespace cloud.charging.open.PKI.Tests
 
         #endregion
 
+        #region AnEd448CSROfOpenSSL_IsRead_AndNoOtherKeyGetsASecondReading()
+
+        /// <summary>
+        /// A CSR as OpenSSL writes it for an Ed448 key ("openssl req -new
+        /// -newkey ed448"), which .NET refuses with a NotSupportedException -
+        /// and that a CSR of any other key .NET refuses stays refused, without
+        /// an exception: here one signed with MD5.
+        /// </summary>
+        [Test]
+        public void AnEd448CSROfOpenSSL_IsRead_AndNoOtherKeyGetsASecondReading()
+        {
+
+            const String openSSL = """
+            -----BEGIN CERTIFICATE REQUEST-----
+            MIHiMGQCAQAwGDEWMBQGA1UEAwwNb3BlbnNzbC1lZDQ0ODBDMAUGAytlcQM6AFMc
+            WR75utACSIwbP1RCKJW/0i4Mqe9Pm4G3ba6BXaQI0ASc2IB8LVc/SB17JK7rUVjj
+            M1L8va+egKAAMAUGAytlcQNzAAC0MgEWF/+5rKpO164L+dT+YK0frJGbeSkNnBOA
+            M3Ud9rH7zXks4EXt6qy5hHYFHe9l7GatZJXcAIqj8vJBnkNUkMDYJK2+Y4o6oZoV
+            mmwkgbHCRB2GpbhgIS0YmciPPnA9p6OCZsfkKYRRO8D9f8YPAA==
+            -----END CERTIFICATE REQUEST-----
+            """;
+
+            Assert.That(PKIStore.TryInspectCSR(openSSL, out var inspection, out var error), Is.True, error);
+            Assert.Multiple(() => {
+                Assert.That(inspection!.CommonName,     Is.EqualTo("openssl-ed448"));
+                Assert.That(inspection.KeyAlgorithm,    Is.EqualTo("ed448"));
+                Assert.That(inspection.SignatureValid,  Is.True);
+            });
+
+            using var rsa = RSA.Create(2048);
+
+            foreach (var attributes in new Org.BouncyCastle.Asn1.Asn1Set?[] { new Org.BouncyCastle.Asn1.DerSet(), null })
+            {
+
+                var md5 = PemEncoding.WriteString(
+                              "CERTIFICATE REQUEST",
+                              new Org.BouncyCastle.Pkcs.Pkcs10CertificationRequest(
+                                  new Org.BouncyCastle.Crypto.Operators.Asn1SignatureFactory("MD5WITHRSA", Org.BouncyCastle.Security.PrivateKeyFactory.CreateKey(rsa.ExportPkcs8PrivateKey())),
+                                  new Org.BouncyCastle.Asn1.X509.X509Name("CN=md5.example"),
+                                  Org.BouncyCastle.Security.PublicKeyFactory.CreateKey(rsa.ExportSubjectPublicKeyInfo()),
+                                  attributes
+                              ).GetDerEncoded()
+                          );
+
+                var read = PKIStore.TryInspectCSR(md5, out var weak, out _);
+
+                Assert.That(read && weak!.SignatureValid, Is.False, $"MD5, attributes: {attributes is not null}");
+
+            }
+
+        }
+
+        #endregion
+
     }
 
 }
